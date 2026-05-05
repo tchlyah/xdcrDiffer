@@ -1,0 +1,66 @@
+services:
+  couchbase:
+    image: couchbase/server-sandbox:7.6.10
+    hostname: couchbase
+    container_name: sgdiffer-couchbase
+    ports:
+      - "8091-8096:8091-8096"
+      - "18091-18096:18091-18096"
+      - "11207:11207"
+      - "11210-11211:11210-11211"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "-u", "Administrator:password", "http://localhost:8091/pools/default"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+    networks:
+      - sgdiffer-net
+
+  cb-init:
+    image: dwdraju/alpine-curl-jq
+    container_name: sgdiffer-cb-init
+    depends_on:
+      couchbase:
+        condition: service_healthy
+    volumes:
+      - ./cb-init/init.sh:/init.sh:ro
+    command: ["bash", "/init.sh"]
+    networks:
+      - sgdiffer-net
+
+  sync-gateway:
+    image: couchbase/sync-gateway:3.3.4-enterprise
+    hostname: sync-gateway
+    container_name: sgdiffer-sync-gateway
+    depends_on:
+      cb-init:
+        condition: service_completed_successfully
+    ports:
+      - "4984-4986:4984-4986"
+    volumes:
+      - ./sgw/config.json:/etc/sync_gateway/config.json:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4984/"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      - sgdiffer-net
+
+  sgw-init:
+    image: dwdraju/alpine-curl-jq
+    container_name: sgdiffer-sgw-init
+    depends_on:
+      sync-gateway:
+        condition: service_healthy
+    volumes:
+      - ./sgw:/sgw:ro
+    command: ["bash", "/sgw/init.sh"]
+    networks:
+      - sgdiffer-net
+
+networks:
+  sgdiffer-net:
+    driver: bridge

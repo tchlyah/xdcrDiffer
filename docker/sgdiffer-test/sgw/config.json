@@ -1,0 +1,21 @@
+{
+  "bootstrap": {
+    "server": "couchbase://couchbase",
+    "username": "sync_gateway",
+    "password": "password",
+    "server_tls_skip_verify": true,
+    "use_tls_server": false
+  },
+  "api": {
+    "admin_interface": ":4985",
+    "public_interface": ":4984",
+    "metrics_interface": ":4986",
+    "admin_interface_authentication": false
+  },
+  "logging": {
+    "console": {
+      "log_level": "info",
+      "log_keys": ["HTTP", "CRUD", "Replicate", "Import"]
+    }
+  }
+}
