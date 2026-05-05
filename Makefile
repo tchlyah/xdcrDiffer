@@ -11,9 +11,12 @@
 GOCMD=go
 GOBUILD=$(GOCMD) build
 BINARY_NAME=xdcrDiffer
+SG_BINARY_NAME=sgdiff
 
 all: build
 build:
 	$(GOBUILD) -o $(BINARY_NAME) -v
+build-sg:
+	$(GOBUILD) -o $(SG_BINARY_NAME) -v ./cmd/sgDiffer
 clean:
-	rm $(BINARY_NAME)
+	rm -f $(BINARY_NAME) $(SG_BINARY_NAME)
