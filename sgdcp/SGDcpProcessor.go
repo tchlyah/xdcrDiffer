@@ -13,6 +13,7 @@
 package sgdcp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 
@@ -55,7 +56,17 @@ func NewSGDcpProcessor(fileHandler *fh.FileHandler, logger *xdcrLog.CommonLogger
 func (p *SGDcpProcessor) Initialize() error { return p.fileHandler.Initialize() }
 func (p *SGDcpProcessor) Close()            { p.fileHandler.Close() }
 
+// sgSystemDocPrefix is the key prefix for SG-internal system documents
+// (_sync:seq, _sync:local:*, _sync:checkpoint:*, etc.). These are not user
+// documents and their content differs between source and target by design in
+// ISGR — they must be excluded from the diff.
+var sgSystemDocPrefix = []byte("_sync:")
+
 func (p *SGDcpProcessor) ProcessMutation(mut *dcp.Mutation) error {
+	if bytes.HasPrefix(mut.Key, sgSystemDocPrefix) {
+		return nil
+	}
+
 	bucket, err := p.fileHandler.GetBucket(mut.Key, mut.Vbno)
 	if err != nil {
 		p.logger.Errorf("sg: bucket lookup failed key=%s vb=%v err=%v", mut.Key, mut.Vbno, err)

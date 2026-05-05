@@ -15,7 +15,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,10 +42,14 @@ type sgOptions struct {
 	sourceBucket       string
 	sourceUser         string
 	sourcePassword     string
+	sourceScope        string
+	sourceCollection   string
 	targetURL          string
 	targetBucket       string
 	targetUser         string
 	targetPassword     string
+	targetScope        string
+	targetCollection   string
 	compareAttachments bool
 	numberOfWorkers    int
 	numberOfBins       int
@@ -61,10 +68,14 @@ func sgArgParse() {
 	flag.StringVar(&sgOpts.sourceBucket, "sourceBucket", "", "source bucket")
 	flag.StringVar(&sgOpts.sourceUser, "sourceUser", "", "source username")
 	flag.StringVar(&sgOpts.sourcePassword, "sourcePassword", "", "source password")
+	flag.StringVar(&sgOpts.sourceScope, "sourceScope", "_default", "source scope (default: _default)")
+	flag.StringVar(&sgOpts.sourceCollection, "sourceCollection", "_default", "source collection (default: _default)")
 	flag.StringVar(&sgOpts.targetURL, "targetURL", "", "target ns_server URL host:port")
 	flag.StringVar(&sgOpts.targetBucket, "targetBucket", "", "target bucket")
 	flag.StringVar(&sgOpts.targetUser, "targetUser", "", "target username")
 	flag.StringVar(&sgOpts.targetPassword, "targetPassword", "", "target password")
+	flag.StringVar(&sgOpts.targetScope, "targetScope", "_default", "target scope (default: _default)")
+	flag.StringVar(&sgOpts.targetCollection, "targetCollection", "_default", "target collection (default: _default)")
 	flag.BoolVar(&sgOpts.compareAttachments, "compareAttachments", false, "compare _sync attachment digests")
 	flag.IntVar(&sgOpts.numberOfWorkers, "numberOfWorkers", 10, "number of parallel DCP/diff workers")
 	flag.IntVar(&sgOpts.numberOfBins, "numberOfBins", 10, "file bins per vbucket")
@@ -137,7 +148,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	caps := metadata.UnitTestGetDefaultCapability()
+	caps := metadata.UnitTestGetCollectionsCapability()
+
+	srcColID, err := lookupCollectionID(sgOpts.sourceURL, sgOpts.sourceBucket, sgOpts.sourceUser, sgOpts.sourcePassword, sgOpts.sourceScope, sgOpts.sourceCollection)
+	if err != nil {
+		logger.Errorf("source collection lookup %s.%s: %v", sgOpts.sourceScope, sgOpts.sourceCollection, err)
+		os.Exit(1)
+	}
+	tgtColID, err := lookupCollectionID(sgOpts.targetURL, sgOpts.targetBucket, sgOpts.targetUser, sgOpts.targetPassword, sgOpts.targetScope, sgOpts.targetCollection)
+	if err != nil {
+		logger.Errorf("target collection lookup %s.%s: %v", sgOpts.targetScope, sgOpts.targetCollection, err)
+		os.Exit(1)
+	}
+	logger.Infof("source collection %s.%s uid=%d, target collection %s.%s uid=%d",
+		sgOpts.sourceScope, sgOpts.sourceCollection, srcColID,
+		sgOpts.targetScope, sgOpts.targetCollection, tgtColID)
 
 	srcFH := fh.NewFileHandler(srcDir, base.TraditionalNumberOfVbuckets, sgOpts.numberOfBins, base.BucketBufferCapacity, false, logger, factory)
 	tgtFH := fh.NewFileHandler(tgtDir, base.TraditionalNumberOfVbuckets, sgOpts.numberOfBins, base.BucketBufferCapacity, false, logger, factory)
@@ -155,12 +180,12 @@ func main() {
 	srcDriver := dcp.NewDcpDriver(logger, base.SourceClusterName, sgOpts.sourceURL, sgOpts.sourceBucket, srcRef,
 		sgOpts.checkpointDir, "", "", 1, sgOpts.numberOfWorkers, sgOpts.numberOfBins, base.DcpHandlerChanSize,
 		bucketOpTimeout, base.MaxNumOfGetStatsRetry, getStatsRetryInterval, getStatsMaxBackoff,
-		base.CheckpointInterval, errChan, wg, true, nil, caps, nil, nil, xUtils,
+		base.CheckpointInterval, errChan, wg, true, nil, caps, []uint32{srcColID}, nil, xUtils,
 		nil, 0, xdcrBase.FilterExpDelNone, nil, base.TraditionalNumberOfVbuckets, factory, srcProc)
 	tgtDriver := dcp.NewDcpDriver(logger, base.TargetClusterName, sgOpts.targetURL, sgOpts.targetBucket, tgtRef,
 		sgOpts.checkpointDir, "", "", 1, sgOpts.numberOfWorkers, sgOpts.numberOfBins, base.DcpHandlerChanSize,
 		bucketOpTimeout, base.MaxNumOfGetStatsRetry, getStatsRetryInterval, getStatsMaxBackoff,
-		base.CheckpointInterval, errChan, wg, true, nil, caps, nil, nil, xUtils,
+		base.CheckpointInterval, errChan, wg, true, nil, caps, []uint32{tgtColID}, nil, xUtils,
 		nil, 0, xdcrBase.FilterExpDelNone, nil, base.TraditionalNumberOfVbuckets, factory, tgtProc)
 
 	if err := srcDriver.Start(); err != nil {
@@ -197,6 +222,57 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Infof("sgDiffer complete. Results in %v", mutationDir)
+}
+
+// lookupCollectionID queries the CB REST API to resolve a scope.collection name pair
+// to the uint32 collection UID used by the DCP filter.
+func lookupCollectionID(nsServerURL, bucket, user, password, scopeName, collectionName string) (uint32, error) {
+	url := fmt.Sprintf("http://%s/pools/default/buckets/%s/scopes", nsServerURL, bucket)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.SetBasicAuth(user, password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("GET %s returned %d", url, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, err
+	}
+	var manifest struct {
+		Scopes []struct {
+			Name        string `json:"name"`
+			Collections []struct {
+				Name string `json:"name"`
+				UID  string `json:"uid"`
+			} `json:"collections"`
+		} `json:"scopes"`
+	}
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		return 0, err
+	}
+	for _, s := range manifest.Scopes {
+		if s.Name != scopeName {
+			continue
+		}
+		for _, c := range s.Collections {
+			if c.Name != collectionName {
+				continue
+			}
+			uid, err := strconv.ParseUint(c.UID, 16, 32)
+			if err != nil {
+				return 0, fmt.Errorf("parse uid %q: %w", c.UID, err)
+			}
+			return uint32(uid), nil
+		}
+	}
+	return 0, fmt.Errorf("collection %s.%s not found in bucket %s", scopeName, collectionName, bucket)
 }
 
 // runFileDiff iterates per-vb / per-bin SGEntry files, calls FilesDiffer with
