@@ -199,7 +199,7 @@ func verifyMisMatch(mismatchKeys []string, differ *FilesDiffer) bool {
 	for _, key := range mismatchKeys {
 		found := false
 		for _, onePair := range differ.BothExistButMismatch {
-			if key == onePair[0].Key {
+			if key == onePair[0].GetKey() {
 				found = true
 				break
 			}
@@ -232,10 +232,10 @@ func TestLoader(t *testing.T) {
 	assert.Nil(err)
 
 	assert.Equal(1, len(differ.file1.entries[0]))
-	assert.Equal(seqno, differ.file1.entries[0][key].Seqno)
+	assert.Equal(seqno, differ.file1.entries[0][key].GetSeqno())
 
 	assert.Equal(1, len(differ.file1.sortedEntries[0]))
-	assert.Equal(seqno, differ.file1.sortedEntries[0][0].Seqno)
+	assert.Equal(seqno, differ.file1.sortedEntries[0][0].GetSeqno())
 }
 
 func TestLoaderWithColFilters(t *testing.T) {
@@ -259,9 +259,10 @@ func TestLoaderWithColFilters(t *testing.T) {
 	assert.Nil(err)
 
 	assert.Equal(1, len(differ.file1.entries[0]))
-	assert.Equal(uint8(len(filterIds)), differ.file1.entries[0][key].ColMigrFilterLen)
+	xe := differ.file1.entries[0][key].(*oneEntry)
+	assert.Equal(uint8(len(filterIds)), xe.ColMigrFilterLen)
 	for i := 0; i < len(filterIds); i++ {
-		assert.Equal(filterIds[i], differ.file1.entries[0][key].ColFiltersMatched[i])
+		assert.Equal(filterIds[i], xe.ColFiltersMatched[i])
 	}
 }
 

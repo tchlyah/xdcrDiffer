@@ -31,6 +31,19 @@ import (
 	"github.com/couchbase/xdcrDiffer/utils"
 )
 
+// DiffableEntry is implemented by entry types from any differ flavour (XDCR oneEntry, SG SGEntry).
+// It exposes the minimal surface that FilesDiffer needs to dedup, sort and diff.
+type DiffableEntry interface {
+	GetKey() string
+	GetSeqno() uint64
+	GetColId() uint32
+	IsMutation() bool
+	Diff(other DiffableEntry) (int, bool)
+}
+
+// EntryReader decodes a single entry from the underlying file. Pluggable per-flavour.
+type EntryReader func(readOp fdp.FileOp, actorId hlv.DocumentSourceId) (DiffableEntry, error)
+
 // Given two DCP Dump files, perform necessary diffing task
 type FilesDiffer struct {
 	file1 FileAttributes
@@ -44,8 +57,8 @@ type FilesDiffer struct {
 	dataLoadWg sync.WaitGroup
 
 	// Diff results
-	MissingFromFile1     []*oneEntry
-	MissingFromFile2     []*oneEntry
+	MissingFromFile1     []DiffableEntry
+	MissingFromFile2     []DiffableEntry
 	BothExistButMismatch []*entryPair
 
 	collectionIdMapping map[uint32][]uint32
@@ -95,13 +108,14 @@ func (d DuplicatedHintMap) ToIntMap() map[string][]int {
 type FileAttributes struct {
 	name          string
 	actorId       hlv.DocumentSourceId
-	entries       map[uint32]map[string]*oneEntry
-	sortedEntries map[uint32][]*oneEntry
+	entries       map[uint32]map[string]DiffableEntry
+	sortedEntries map[uint32][]DiffableEntry
 	readOp        fdp.FileOp
 	closeOp       func() error
+	readEntry     EntryReader
 }
 
-func NewFileAttribute(fileName string, factory *file.Factory) (*FileAttributes, error) {
+func NewFileAttribute(fileName string, factory *file.Factory, readEntry EntryReader) (*FileAttributes, error) {
 	f, err := factory.OpenFile(fileName, os.O_RDONLY, 0, file.ReadMode)
 	if err != nil {
 		return nil, err
@@ -109,10 +123,11 @@ func NewFileAttribute(fileName string, factory *file.Factory) (*FileAttributes, 
 
 	attr := &FileAttributes{
 		name:          fileName,
-		entries:       make(map[uint32]map[string]*oneEntry),
-		sortedEntries: make(map[uint32][]*oneEntry),
+		entries:       make(map[uint32]map[string]DiffableEntry),
+		sortedEntries: make(map[uint32][]DiffableEntry),
 		readOp:        f.Read,
 		closeOp:       f.Close,
+		readEntry:     readEntry,
 	}
 	return attr, nil
 }
@@ -142,9 +157,9 @@ func (oneEntry *oneEntry) String() string {
 		oneEntry.Key, oneEntry.Seqno, docMeta.RevSeq, docMeta.Cas, docMeta.Flags, docMeta.Expiry, docMeta.Opcode, docMeta.DataType, hex.EncodeToString(oneEntry.BodyHash[:]), oneEntry.ColId)
 }
 
-type entryPair [2]*oneEntry
+type entryPair [2]DiffableEntry
 
-type ByKeyName []*oneEntry
+type ByKeyName []DiffableEntry
 
 func shaCompare(a, b [sha512.Size]byte) bool {
 	for i := 0; i < sha512.Size; i++ {
@@ -163,32 +178,40 @@ func shaCompare(a, b [sha512.Size]byte) bool {
 //	1 - If entry name > other name
 //
 // -1 - If entry name < other name
-func (entry oneEntry) Diff(other oneEntry) (int, bool) {
+func (entry *oneEntry) Diff(other DiffableEntry) (int, bool) {
+	otherEntry, ok := other.(*oneEntry)
+	if !ok {
+		return 0, false
+	}
 	var err error
 	var match bool
-	if entry.Key != other.Key {
-		if entry.Key > other.Key {
+	if entry.Key != otherEntry.Key {
+		if entry.Key > otherEntry.Key {
 			return 1, false
 		} else {
 			return -1, false
 		}
 	}
 
-	err = SetHlv(entry.CrMeta, other.CrMeta, entry.ActorID, other.ActorID)
+	err = SetHlv(entry.CrMeta, otherEntry.CrMeta, entry.ActorID, otherEntry.ActorID)
 	if err != nil {
 		// An err is populated only if implict construction of HLVs are not possible --> this implies that there is a diff
 		return 0, false
 	}
-	match, err = entry.CrMeta.Diff(other.CrMeta, xdcrBase.GetHLVPruneFunction(entry.CrMeta.GetDocumentMetadata().Cas, sourcePruningWindow.get()), xdcrBase.GetHLVPruneFunction(other.CrMeta.GetDocumentMetadata().Cas, targetPruningWindow.get()))
+	match, err = entry.CrMeta.Diff(otherEntry.CrMeta, xdcrBase.GetHLVPruneFunction(entry.CrMeta.GetDocumentMetadata().Cas, sourcePruningWindow.get()), xdcrBase.GetHLVPruneFunction(otherEntry.CrMeta.GetDocumentMetadata().Cas, targetPruningWindow.get()))
 	if err != nil { // error is returned by the Diff method only if either of the HLVs are nil
-		if entry.CrMeta.GetHLV() == nil && other.CrMeta.GetHLV() == nil { // if both the HLVs are nil return true
+		if entry.CrMeta.GetHLV() == nil && otherEntry.CrMeta.GetHLV() == nil { // if both the HLVs are nil return true
 			return 0, true
 		} else { // if only one them if nil => its a programming error(should not happen)
-			panic(fmt.Sprintf("Programming error - found one of HLVs to be nil. SourceHlv: %v, TargetHlv: %v", entry.CrMeta.GetHLV(), other.CrMeta.GetHLV()))
+			panic(fmt.Sprintf("Programming error - found one of HLVs to be nil. SourceHlv: %v, TargetHlv: %v", entry.CrMeta.GetHLV(), otherEntry.CrMeta.GetHLV()))
 		}
 	}
 	return 0, match
 }
+
+func (entry *oneEntry) GetKey() string   { return entry.Key }
+func (entry *oneEntry) GetSeqno() uint64 { return entry.Seqno }
+func (entry *oneEntry) GetColId() uint32 { return entry.ColId }
 
 func SetHlv(crMeta1, crMeta2 *crMeta.CRMetadata, bucketUUID1, bucketUUID2 hlv.DocumentSourceId) error {
 	hlv1 := crMeta1.GetHLV()
@@ -238,11 +261,16 @@ func (srcEntry *oneEntry) MapsToTargetCol(tgtColId uint32, colFilterTgtIds []uin
 }
 
 func NewFilesDiffer(file1, file2 string, collectionMapping map[uint32][]uint32, colFilterStrings []string, colFilterTgtIds []uint32, logger *xdcrLog.CommonLogger, factory *file.Factory) (*FilesDiffer, error) {
-	file1Attr, err := NewFileAttribute(file1, factory)
+	return NewFilesDifferWithReader(file1, file2, collectionMapping, colFilterStrings, colFilterTgtIds, logger, factory, XDCRReadEntry)
+}
+
+// NewFilesDifferWithReader allows callers (e.g., sgDiffer) to plug in a custom EntryReader.
+func NewFilesDifferWithReader(file1, file2 string, collectionMapping map[uint32][]uint32, colFilterStrings []string, colFilterTgtIds []uint32, logger *xdcrLog.CommonLogger, factory *file.Factory, readEntry EntryReader) (*FilesDiffer, error) {
+	file1Attr, err := NewFileAttribute(file1, factory, readEntry)
 	if err != nil {
 		return nil, err
 	}
-	file2Attr, err := NewFileAttribute(file2, factory)
+	file2Attr, err := NewFileAttribute(file2, factory, readEntry)
 	if err != nil {
 		return nil, err
 	}
@@ -262,6 +290,19 @@ func NewFilesDiffer(file1, file2 string, collectionMapping map[uint32][]uint32, 
 		differ.collectionIdMapping[0] = []uint32{0}
 	}
 	return differ, nil
+}
+
+// XDCRReadEntry is the default EntryReader for the XDCR (oneEntry) binary format.
+func XDCRReadEntry(readOp fdp.FileOp, actorId hlv.DocumentSourceId) (DiffableEntry, error) {
+	return getOneEntry(readOp, actorId)
+}
+
+// entryToString prints any DiffableEntry; falls back to %v if String() is unavailable.
+func entryToString(e DiffableEntry) string {
+	if s, ok := e.(fmt.Stringer); ok {
+		return s.String()
+	}
+	return fmt.Sprintf("Key=%s Seqno=%d ColId=%d", e.GetKey(), e.GetSeqno(), e.GetColId())
 }
 
 func UpdateCrMeta(crMetadata *crMeta.CRMetadata, actorID hlv.DocumentSourceId, hlvbytes []byte, pRev uint64) error {
@@ -414,27 +455,28 @@ func getOneEntry(readOp fdp.FileOp, actorId hlv.DocumentSourceId) (*oneEntry, er
 }
 
 func (a ByKeyName) Len() int           { return len(a) }
-func (a ByKeyName) Swap(i, j int)      { *a[i], *a[j] = *a[j], *a[i] }
-func (a ByKeyName) Less(i, j int) bool { return a[i].Key < a[j].Key }
+func (a ByKeyName) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
+func (a ByKeyName) Less(i, j int) bool { return a[i].GetKey() < a[j].GetKey() }
 
 func (attr *FileAttributes) fillAndDedupEntries() error {
 	var err error
-	var entry *oneEntry
+	var entry DiffableEntry
 	for {
-		entry, err = getOneEntry(attr.readOp, attr.actorId)
+		entry, err = attr.readEntry(attr.readOp, attr.actorId)
 		if err != nil {
 			break
 		}
-		_, exists := attr.entries[entry.ColId]
-		if !exists {
-			attr.entries[entry.ColId] = make(map[string]*oneEntry)
+		colId := entry.GetColId()
+		key := entry.GetKey()
+		if _, exists := attr.entries[colId]; !exists {
+			attr.entries[colId] = make(map[string]DiffableEntry)
 		}
-		if curEntry, ok := attr.entries[entry.ColId][entry.Key]; !ok {
-			attr.entries[entry.ColId][entry.Key] = entry
+		if curEntry, ok := attr.entries[colId][key]; !ok {
+			attr.entries[colId][key] = entry
 		} else {
 			// Replace the entry in the map if the seqno is newer
-			if entry.Seqno > curEntry.Seqno {
-				attr.entries[entry.ColId][entry.Key] = entry
+			if entry.GetSeqno() > curEntry.GetSeqno() {
+				attr.entries[colId][key] = entry
 			}
 		}
 	}
@@ -450,7 +492,9 @@ func (attr *FileAttributes) sortEntries() {
 		for _, v := range entriesOfThisCollection {
 			attr.sortedEntries[colId] = append(attr.sortedEntries[colId], v)
 		}
-		sort.Sort(ByKeyName(attr.sortedEntries[colId]))
+		sortable := ByKeyName(attr.sortedEntries[colId])
+		sort.Sort(sortable)
+		attr.sortedEntries[colId] = sortable
 	}
 }
 
@@ -510,8 +554,8 @@ func (differ *FilesDiffer) diffSorted() (map[uint32][]string, map[uint32][]strin
 				item2 := differ.file2.sortedEntries[tgtColId][j]
 				differ.addMigrationHintIfNeeded(colMigrationMode, item1, migrationHintMap)
 
-				keyCompare, match := item1.Diff(*item2)
-				validComparison := !colMigrationMode || item1.MapsToTargetCol(item2.ColId, differ.colFilterTgtIds, tgtColId) && item1.IsMutation() && item2.IsMutation()
+				keyCompare, match := item1.Diff(item2)
+				validComparison := !colMigrationMode || mapsToTargetCol(item1, item2.GetColId(), differ.colFilterTgtIds, tgtColId) && item1.IsMutation() && item2.IsMutation()
 				if match {
 					// Both items are the same
 					i++
@@ -524,9 +568,9 @@ func (differ *FilesDiffer) diffSorted() (map[uint32][]string, map[uint32][]strin
 							onePair[0] = item1
 							onePair[1] = item2
 							differ.BothExistButMismatch = append(differ.BothExistButMismatch, &onePair)
-							diffKeys = append(diffKeys, item1.Key)
-							addToSrcDiffMapIfNotAdded(srcDedupMap, item1.Key, srcDiffMap, srcColId)
-							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item1.Key)
+							diffKeys = append(diffKeys, item1.GetKey())
+							addToSrcDiffMapIfNotAdded(srcDedupMap, item1.GetKey(), srcDiffMap, srcColId)
+							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item1.GetKey())
 						}
 						i++
 						j++
@@ -534,18 +578,18 @@ func (differ *FilesDiffer) diffSorted() (map[uint32][]string, map[uint32][]strin
 						// Like "a" < "b", where a is 1 and b is 2
 						if validComparison {
 							differ.MissingFromFile2 = append(differ.MissingFromFile2, item1)
-							diffKeys = append(diffKeys, item1.Key)
-							addToSrcDiffMapIfNotAdded(srcDedupMap, item1.Key, srcDiffMap, srcColId)
-							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item1.Key)
+							diffKeys = append(diffKeys, item1.GetKey())
+							addToSrcDiffMapIfNotAdded(srcDedupMap, item1.GetKey(), srcDiffMap, srcColId)
+							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item1.GetKey())
 						}
 						i++
 					} else {
 						// "b" > "a", leading to keyCompare > 0
 						if validComparison {
 							differ.MissingFromFile1 = append(differ.MissingFromFile1, item2)
-							diffKeys = append(diffKeys, item2.Key)
-							addToSrcDiffMapIfNotAdded(srcDedupMap, item2.Key, srcDiffMap, srcColId)
-							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item2.Key)
+							diffKeys = append(diffKeys, item2.GetKey())
+							addToSrcDiffMapIfNotAdded(srcDedupMap, item2.GetKey(), srcDiffMap, srcColId)
+							tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], item2.GetKey())
 						}
 						j++
 					}
@@ -556,10 +600,10 @@ func (differ *FilesDiffer) diffSorted() (map[uint32][]string, map[uint32][]strin
 				// This means that all the rest of the entries in file1 are missing from file2
 				item1 := differ.file1.sortedEntries[srcColId][i]
 				differ.addMigrationHintIfNeeded(colMigrationMode, item1, migrationHintMap)
-				validComparison := !colMigrationMode || item1.MapsToTargetCol(tgtColId, differ.colFilterTgtIds, tgtColId) && item1.IsMutation()
+				validComparison := !colMigrationMode || mapsToTargetCol(item1, tgtColId, differ.colFilterTgtIds, tgtColId) && item1.IsMutation()
 				if validComparison {
 					differ.MissingFromFile2 = append(differ.MissingFromFile2, item1)
-					addToSrcDiffMapIfNotAdded(srcDedupMap, item1.Key, srcDiffMap, srcColId)
+					addToSrcDiffMapIfNotAdded(srcDedupMap, item1.GetKey(), srcDiffMap, srcColId)
 				}
 			}
 
@@ -569,8 +613,9 @@ func (differ *FilesDiffer) diffSorted() (map[uint32][]string, map[uint32][]strin
 			if !colMigrationMode {
 				for ; j < file2Len; j++ {
 					// This means that all the rest of the entries in file2 are missing from file1
-					differ.MissingFromFile1 = append(differ.MissingFromFile1, differ.file2.sortedEntries[tgtColId][j])
-					tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], differ.file2.sortedEntries[tgtColId][j].Key)
+					tail := differ.file2.sortedEntries[tgtColId][j]
+					differ.MissingFromFile1 = append(differ.MissingFromFile1, tail)
+					tgtDiffMap[tgtColId] = append(tgtDiffMap[tgtColId], tail.GetKey())
 				}
 			}
 		}
@@ -634,8 +679,8 @@ func (differ *FilesDiffer) PrettyPrintResult() {
 			fmt.Printf("=========================================\n")
 			for i := 0; i < mismatchCnt; i++ {
 				fmt.Printf("--------------------------------------\n")
-				fmt.Printf("File1: %v\n", differ.BothExistButMismatch[i][0].String())
-				fmt.Printf("File2: %v\n", differ.BothExistButMismatch[i][1].String())
+				fmt.Printf("File1: %v\n", entryToString(differ.BothExistButMismatch[i][0]))
+				fmt.Printf("File2: %v\n", entryToString(differ.BothExistButMismatch[i][1]))
 			}
 			fmt.Printf("=========================================\n")
 		}
@@ -643,7 +688,7 @@ func (differ *FilesDiffer) PrettyPrintResult() {
 			fmt.Printf("%v Docs exist in %v that are missing from %v:\n", missing2Cnt, differ.file1.name, differ.file2.name)
 			fmt.Printf("-------------------------------------------------\n")
 			for i := 0; i < missing2Cnt; i++ {
-				fmt.Printf("%v\n", differ.MissingFromFile2[i].String())
+				fmt.Printf("%v\n", entryToString(differ.MissingFromFile2[i]))
 			}
 			fmt.Printf("-------------------------------------------------\n")
 		}
@@ -651,7 +696,7 @@ func (differ *FilesDiffer) PrettyPrintResult() {
 			fmt.Printf("%v Docs exist in %v that are missing from %v:\n", missing1Cnt, differ.file2.name, differ.file1.name)
 			fmt.Printf("-------------------------------------------------\n")
 			for i := 0; i < missing1Cnt; i++ {
-				fmt.Printf("%v\n", differ.MissingFromFile1[i].String())
+				fmt.Printf("%v\n", entryToString(differ.MissingFromFile1[i]))
 			}
 			fmt.Printf("-------------------------------------------------\n")
 		}
@@ -670,8 +715,13 @@ func (differ *FilesDiffer) diffToJson() ([]byte, error) {
 	return ret, err
 }
 
-func (differ *FilesDiffer) addMigrationHintIfNeeded(migrationMode bool, item1 *oneEntry, hintMap map[string][]uint32) {
+func (differ *FilesDiffer) addMigrationHintIfNeeded(migrationMode bool, item DiffableEntry, hintMap map[string][]uint32) {
 	if !migrationMode {
+		return
+	}
+	// Migration mode is XDCR-only, so the entry must be a *oneEntry.
+	item1, ok := item.(*oneEntry)
+	if !ok {
 		return
 	}
 	if _, exists := hintMap[item1.Key]; !exists {
@@ -686,4 +736,14 @@ func (differ *FilesDiffer) addMigrationHintIfNeeded(migrationMode bool, item1 *o
 			differ.duplicatedHintMap[item1.Key] = item1.ColFiltersMatched
 		}
 	}
+}
+
+// mapsToTargetCol bridges colMigration validation to DiffableEntry.
+// Only XDCR oneEntry carries collection-filter info; other entry types pass through (return false → skip migration).
+func mapsToTargetCol(item DiffableEntry, tgtColId uint32, colFilterTgtIds []uint32, currentTgtFileColId uint32) bool {
+	xe, ok := item.(*oneEntry)
+	if !ok {
+		return false
+	}
+	return xe.MapsToTargetCol(tgtColId, colFilterTgtIds, currentTgtFileColId)
 }
