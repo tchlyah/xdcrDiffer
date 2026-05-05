@@ -42,6 +42,7 @@ import (
 	"github.com/couchbase/xdcrDiffer/differ"
 	"github.com/couchbase/xdcrDiffer/encryption"
 	"github.com/couchbase/xdcrDiffer/file"
+	fh "github.com/couchbase/xdcrDiffer/fileHandler"
 	"github.com/couchbase/xdcrDiffer/utils"
 	"github.com/stretchr/testify/mock"
 	"gopkg.in/yaml.v3"
@@ -1076,12 +1077,15 @@ func (difftool *xdcrDiffTool) runMutationDiffer() {
 
 func startDcpDriver(logger *xdcrLog.CommonLogger, name, url, bucketName string, ref *metadata.RemoteClusterReference, fileDir, checkpointFileDir, oldCheckpointFileName, newCheckpointFileName string, numberOfDcpClients, numberOfWorkersPerDcpClient, numberOfBins, dcpHandlerChanSize, bucketOpTimeout, maxNumOfGetStatsRetry, getStatsRetryInterval, getStatsMaxBackoff, checkpointInterval uint64, errChan chan error, waitGroup *sync.WaitGroup, completeBySeqno bool, filter xdcrParts.Filter, capabilities metadata.Capability, collectionIDs []uint32, colMigrationFilters []string, utils xdcrUtils.UtilsIface, bucketBufferCap int, migrationMapping metadata.CollectionNamespaceMapping, mobileCompat int, expDelMode xdcrBase.FilterExpDelType, xattrKeysForNoCompare map[string]bool, numberOfVbuckets uint16, isVariableVB bool, factory *file.Factory) *dcp.DcpDriver {
 	waitGroup.Add(1)
-	dcpDriver := dcp.NewDcpDriver(logger, name, url, bucketName, ref, fileDir, checkpointFileDir, oldCheckpointFileName,
+	requiresVBRemapping := isVariableVB && numberOfVbuckets != base.TraditionalNumberOfVbuckets
+	fileHandler := fh.NewFileHandler(fileDir, numberOfVbuckets, int(numberOfBins), bucketBufferCap, requiresVBRemapping, logger, factory)
+	processor := dcp.NewXDCRProcessor(fileHandler, logger)
+	dcpDriver := dcp.NewDcpDriver(logger, name, url, bucketName, ref, checkpointFileDir, oldCheckpointFileName,
 		newCheckpointFileName, int(numberOfDcpClients), int(numberOfWorkersPerDcpClient), int(numberOfBins),
 		int(dcpHandlerChanSize), time.Duration(bucketOpTimeout)*time.Second, int(maxNumOfGetStatsRetry),
 		time.Duration(getStatsRetryInterval)*time.Second, time.Duration(getStatsMaxBackoff)*time.Second,
 		int(checkpointInterval), errChan, waitGroup, completeBySeqno, filter, capabilities, collectionIDs, colMigrationFilters,
-		utils, bucketBufferCap, migrationMapping, mobileCompat, expDelMode, xattrKeysForNoCompare, numberOfVbuckets, isVariableVB, factory)
+		utils, migrationMapping, mobileCompat, expDelMode, xattrKeysForNoCompare, numberOfVbuckets, factory, processor)
 	// dcp driver startup may take some time. Do it asynchronously
 	go startDcpDriverAysnc(dcpDriver, errChan, logger)
 	return dcpDriver

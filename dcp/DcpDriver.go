@@ -23,7 +23,6 @@ import (
 	xdcrUtils "github.com/couchbase/goxdcr/v8/utils"
 	"github.com/couchbase/xdcrDiffer/base"
 	"github.com/couchbase/xdcrDiffer/file"
-	fh "github.com/couchbase/xdcrDiffer/fileHandler"
 	"github.com/couchbase/xdcrDiffer/utils"
 )
 
@@ -64,7 +63,7 @@ type DcpDriver struct {
 	expDelMode            xdcrBase.FilterExpDelType
 	xattrKeysForNoCompare map[string]bool
 	numberOfVbuckets      uint16
-	fileHandler           *fh.FileHandler
+	processor             MutationProcessor
 
 	// various counters
 	totalNumReceivedFromDCP                uint64
@@ -94,7 +93,7 @@ const (
 	DriverStateStopped DriverState = iota
 )
 
-func NewDcpDriver(logger *xdcrLog.CommonLogger, name, url, bucketName string, ref *metadata.RemoteClusterReference, fileDir, checkpointFileDir, oldCheckpointFileName, newCheckpointFileName string, numberOfClients, numberOfWorkers, numberOfBins, dcpHandlerChanSize int, bucketOpTimeout time.Duration, maxNumOfGetStatsRetry int, getStatsRetryInterval, getStatsMaxBackoff time.Duration, checkpointInterval int, errChan chan error, waitGroup *sync.WaitGroup, completeBySeqno bool, filter xdcrParts.Filter, capabilities metadata.Capability, collectionIds []uint32, colMigrationFilters []string, utils xdcrUtils.UtilsIface, bufferCap int, migrationMapping metadata.CollectionNamespaceMapping, mobileCompat int, expDelMode xdcrBase.FilterExpDelType, xattrKeysForNoCompare map[string]bool, numberOfVbuckets uint16, isVariableVB bool, factory *file.Factory) *DcpDriver {
+func NewDcpDriver(logger *xdcrLog.CommonLogger, name, url, bucketName string, ref *metadata.RemoteClusterReference, checkpointFileDir, oldCheckpointFileName, newCheckpointFileName string, numberOfClients, numberOfWorkers, numberOfBins, dcpHandlerChanSize int, bucketOpTimeout time.Duration, maxNumOfGetStatsRetry int, getStatsRetryInterval, getStatsMaxBackoff time.Duration, checkpointInterval int, errChan chan error, waitGroup *sync.WaitGroup, completeBySeqno bool, filter xdcrParts.Filter, capabilities metadata.Capability, collectionIds []uint32, colMigrationFilters []string, utils xdcrUtils.UtilsIface, migrationMapping metadata.CollectionNamespaceMapping, mobileCompat int, expDelMode xdcrBase.FilterExpDelType, xattrKeysForNoCompare map[string]bool, numberOfVbuckets uint16, factory *file.Factory, processor MutationProcessor) *DcpDriver {
 	dcpDriver := &DcpDriver{
 		Name:                  name,
 		url:                   url,
@@ -125,9 +124,8 @@ func NewDcpDriver(logger *xdcrLog.CommonLogger, name, url, bucketName string, re
 		xattrKeysForNoCompare: xattrKeysForNoCompare,
 		numberOfVbuckets:      numberOfVbuckets,
 		factory:               factory,
+		processor:             processor,
 	}
-	requiresVBRemapping := isVariableVB && numberOfVbuckets != base.TraditionalNumberOfVbuckets
-	dcpDriver.fileHandler = fh.NewFileHandler(fileDir, numberOfVbuckets, numberOfBins, bufferCap, requiresVBRemapping, logger, factory)
 	var vbno uint16
 	for vbno = 0; vbno < dcpDriver.numberOfVbuckets; vbno++ {
 		dcpDriver.vbStateMap[vbno] = &VBStateWithLock{
@@ -153,9 +151,9 @@ func (d *DcpDriver) Start() error {
 		d.logger.Errorf("%v error populating credentials. err=%v\n", d.Name, err)
 		return err
 	}
-	err = d.fileHandler.Initialize()
+	err = d.processor.Initialize()
 	if err != nil {
-		d.logger.Errorf("%v error in initializing file handler. err=%v", d.Name, err)
+		d.logger.Errorf("%v error in initializing processor. err=%v", d.Name, err)
 		return err
 	}
 
@@ -242,7 +240,7 @@ func (d *DcpDriver) Stop() error {
 	d.childWaitGroup.Wait()
 
 	// close all the open files
-	d.fileHandler.Close()
+	d.processor.Close()
 
 	err := d.checkpointManager.Stop()
 	if err != nil {
@@ -278,7 +276,7 @@ func (d *DcpDriver) initializeDcpClients() {
 
 		d.childWaitGroup.Add(1)
 		dcpClient := NewDcpClient(d, i, vbList, d.childWaitGroup, d.startVbtsDoneChan, d.capabilities, d.collectionIDs,
-			d.colMigrationFilters, d.utils, d.migrationMapping, d.fileHandler)
+			d.colMigrationFilters, d.utils, d.migrationMapping, d.processor)
 		d.clients[i] = dcpClient
 	}
 }

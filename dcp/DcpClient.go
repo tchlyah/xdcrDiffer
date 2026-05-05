@@ -24,7 +24,6 @@ import (
 	"github.com/couchbase/goxdcr/v8/metadata"
 	xdcrUtils "github.com/couchbase/goxdcr/v8/utils"
 	"github.com/couchbase/xdcrDiffer/base"
-	fh "github.com/couchbase/xdcrDiffer/fileHandler"
 	"github.com/couchbase/xdcrDiffer/utils"
 )
 
@@ -53,10 +52,10 @@ type DcpClient struct {
 
 	kvSSLPortMap xdcrBase.SSLPortMap
 	kvVbMap      map[string][]uint16
-	fileHandler  *fh.FileHandler
+	processor    MutationProcessor
 }
 
-func NewDcpClient(dcpDriver *DcpDriver, i int, vbList []uint16, waitGroup *sync.WaitGroup, startVbtsDoneChan chan bool, capabilities metadata.Capability, collectionIds []uint32, colMigrationFilters []string, utils xdcrUtils.UtilsIface, migrationMapping metadata.CollectionNamespaceMapping, fileHandler *fh.FileHandler) *DcpClient {
+func NewDcpClient(dcpDriver *DcpDriver, i int, vbList []uint16, waitGroup *sync.WaitGroup, startVbtsDoneChan chan bool, capabilities metadata.Capability, collectionIds []uint32, colMigrationFilters []string, utils xdcrUtils.UtilsIface, migrationMapping metadata.CollectionNamespaceMapping, processor MutationProcessor) *DcpClient {
 	return &DcpClient{
 		Name:                fmt.Sprintf("%v_%v", dcpDriver.Name, i),
 		dcpDriver:           dcpDriver,
@@ -73,7 +72,7 @@ func NewDcpClient(dcpDriver *DcpDriver, i int, vbList []uint16, waitGroup *sync.
 		colMigrationFilters: colMigrationFilters,
 		utils:               utils,
 		migrationMapping:    migrationMapping,
-		fileHandler:         fileHandler,
+		processor:           processor,
 	}
 }
 
@@ -294,7 +293,7 @@ func (c *DcpClient) initializeDcpHandlers() error {
 		dcpHandler, err := NewDcpHandler(c, i, vbList, c.dcpDriver.numberOfBins,
 			c.dcpDriver.dcpHandlerChanSize, c.dcpDriver.IncrementDocReceived,
 			c.dcpDriver.IncrementSysOrUnsubbedEventReceived, c.colMigrationFilters, c.utils,
-			c.migrationMapping, c.fileHandler)
+			c.migrationMapping, c.processor)
 		if err != nil {
 			c.logger.Errorf("Error constructing dcp handler. err=%v\n", err)
 			return err

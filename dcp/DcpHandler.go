@@ -27,7 +27,6 @@ import (
 	"github.com/couchbase/goxdcr/v8/metadata"
 	xdcrUtils "github.com/couchbase/goxdcr/v8/utils"
 	"github.com/couchbase/xdcrDiffer/base"
-	fh "github.com/couchbase/xdcrDiffer/fileHandler"
 )
 
 // implements StreamObserver
@@ -52,10 +51,10 @@ type DcpHandler struct {
 	mobileCompatible              int
 	expDelMode                    xdcrBase.FilterExpDelType
 	xattrIterator                 *xdcrBase.XattrIterator
-	fileHandler                   *fh.FileHandler
+	processor                     MutationProcessor
 }
 
-func NewDcpHandler(dcpClient *DcpClient, index int, vbList []uint16, numberOfBins, dataChanSize int, incReceivedCounter, incSysOrUnsubbedEvtReceived func(), colMigrationFilters []string, utils xdcrUtils.UtilsIface, migrationMapping metadata.CollectionNamespaceMapping, fileHandler *fh.FileHandler) (*DcpHandler, error) {
+func NewDcpHandler(dcpClient *DcpClient, index int, vbList []uint16, numberOfBins, dataChanSize int, incReceivedCounter, incSysOrUnsubbedEvtReceived func(), colMigrationFilters []string, utils xdcrUtils.UtilsIface, migrationMapping metadata.CollectionNamespaceMapping, processor MutationProcessor) (*DcpHandler, error) {
 	if len(vbList) == 0 {
 		return nil, fmt.Errorf("vbList is empty for handler %v", index)
 	}
@@ -78,7 +77,7 @@ func NewDcpHandler(dcpClient *DcpClient, index int, vbList []uint16, numberOfBin
 		mobileCompatible:              dcpClient.dcpDriver.mobileCompatible,
 		expDelMode:                    dcpClient.dcpDriver.expDelMode,
 		xattrIterator:                 &xdcrBase.XattrIterator{},
-		fileHandler:                   fileHandler,
+		processor:                     processor,
 	}, nil
 }
 
@@ -172,17 +171,9 @@ func (dh *DcpHandler) processMutation(mut *Mutation) {
 		mut.ColFiltersMatched = filterIdsMatched
 	}
 
-	bucket, err := dh.fileHandler.GetBucket(mut.Key, mut.Vbno)
-	if err != nil {
-		dh.logger.Errorf("failed to write mutation for document %s with cas %v revID %v. err=%v", mut.Key, mut.Cas, mut.RevId, err)
-		return
-	}
-
-	ret, err := mut.Serialize()
-	if err != nil {
-		dh.logger.Errorf("error in Serializing the mutation pertaining to the document with the key:%v ,err:%v\n", mut.Key, err)
-	} else {
-		bucket.Write(ret)
+	if err := dh.processor.ProcessMutation(mut); err != nil {
+		// processor implementation is responsible for logging
+		_ = err
 	}
 }
 
