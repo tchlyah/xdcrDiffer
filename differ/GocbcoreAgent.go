@@ -118,6 +118,10 @@ func (a *GocbcoreAgent) setupGocbcoreAgent(config *gocbcore.AgentConfig) (err er
 	return
 }
 
+// RawAgent returns the underlying gocbcore.Agent for callers (e.g. sgDiffer)
+// that need to issue subdoc operations not exposed by GocbcoreAgent.
+func (a *GocbcoreAgent) RawAgent() *gocbcore.Agent { return a.agent }
+
 func (a *GocbcoreAgent) Get(key string, callbackFunc func(result *gocbcore.GetResult, err error), colId uint32) error {
 	opts := gocbcore.GetOptions{
 		Key:           []byte(key),
