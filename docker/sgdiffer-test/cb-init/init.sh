@@ -45,19 +45,23 @@ curl_check "alternate-addr" "200" \
 
 echo ""
 echo "=== Creating bucket: ${BUCKET} ==="
-curl_check "bucket-create" "202" \
-  -u "${CB_USER}:${CB_PASS}" \
-  -X POST "${CB_URL}/pools/default/buckets" \
-  -d "name=${BUCKET}&bucketType=couchbase&ramQuotaMB=200&replicaNumber=0&flushEnabled=1&durabilityMinLevel=none"
+if curl -sf -u "${CB_USER}:${CB_PASS}" "${CB_URL}/pools/default/buckets/${BUCKET}" > /dev/null 2>&1; then
+  echo "  bucket ${BUCKET} already exists, skipping"
+else
+  curl_check "bucket-create" "202" \
+    -u "${CB_USER}:${CB_PASS}" \
+    -X POST "${CB_URL}/pools/default/buckets" \
+    -d "name=${BUCKET}&bucketType=couchbase&ramQuotaMB=200&replicaNumber=0&flushEnabled=1&durabilityMinLevel=none"
 
-echo "Waiting for bucket to be ready..."
-sleep 8
-until curl -sf -u "${CB_USER}:${CB_PASS}" \
-    "${CB_URL}/pools/default/buckets/${BUCKET}" > /dev/null 2>&1; do
-  echo "  bucket not ready yet..."
-  sleep 3
-done
-echo "Bucket ready."
+  echo "Waiting for bucket to be ready..."
+  sleep 8
+  until curl -sf -u "${CB_USER}:${CB_PASS}" \
+      "${CB_URL}/pools/default/buckets/${BUCKET}" > /dev/null 2>&1; do
+    echo "  bucket not ready yet..."
+    sleep 3
+  done
+  echo "Bucket ready."
+fi
 
 echo ""
 echo "=== Creating sync_gateway RBAC user ==="
