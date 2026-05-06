@@ -12,6 +12,7 @@ package sgdiffer
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -164,7 +165,12 @@ func couchbaseConn(server string) string {
 	if strings.HasPrefix(server, base.CouchbasePrefix) || strings.HasPrefix(server, base.CouchbaseSecurePrefix) {
 		return server
 	}
-	return base.CouchbasePrefix + server
+	// gocbcore couchbase:// scheme does not accept an explicit port — strip it.
+	host := server
+	if h, _, err := net.SplitHostPort(server); err == nil {
+		host = h
+	}
+	return base.CouchbasePrefix + host
 }
 
 func first(s []string) string {
