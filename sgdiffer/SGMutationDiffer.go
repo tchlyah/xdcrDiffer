@@ -39,6 +39,22 @@ type SGGetResult struct {
 	Err         string            `json:"err,omitempty"`
 }
 
+// sgColResults holds mutation diff results for one collection.
+type sgColResults struct {
+	mismatch          map[string][2]*SGGetResult
+	missingFromSource map[string]*SGGetResult
+	missingFromTarget map[string]*SGGetResult
+	keysWithError     []string
+}
+
+func newSGColResults() *sgColResults {
+	return &sgColResults{
+		mismatch:          make(map[string][2]*SGGetResult),
+		missingFromSource: make(map[string]*SGGetResult),
+		missingFromTarget: make(map[string]*SGGetResult),
+	}
+}
+
 // SGMutationDiffer re-confirms each candidate diff key by issuing subdoc-GETs
 // for `_sync.rev` against both clusters. Eliminates in-flight false positives.
 type SGMutationDiffer struct {
@@ -60,11 +76,13 @@ type SGMutationDiffer struct {
 	sourceAgent *differ.GocbcoreAgent
 	targetAgent *differ.GocbcoreAgent
 
-	mu                sync.Mutex
-	mismatch          map[string][2]*SGGetResult
-	missingFromSource map[string]*SGGetResult
-	missingFromTarget map[string]*SGGetResult
-	keysWithError     []string
+	// set by loadDiffKeys
+	colIdMapping map[uint32]uint32 // srcColId → tgtColId
+	colIdNames   map[uint32]string // srcColId → collectionName
+
+	mu            sync.Mutex
+	resultsByCol  map[uint32]*sgColResults // srcColId → results
+	keysWithError []string
 
 	totalProcessed uint32
 }
@@ -93,19 +111,17 @@ func NewSGMutationDiffer(
 		compareAttachments: compareAttachments,
 		logger:             logger,
 		factory:            factory,
-		mismatch:           make(map[string][2]*SGGetResult),
-		missingFromSource:  make(map[string]*SGGetResult),
-		missingFromTarget:  make(map[string]*SGGetResult),
+		resultsByCol:       make(map[uint32]*sgColResults),
 	}
 }
 
 func (d *SGMutationDiffer) Run() error {
-	keys, err := d.loadDiffKeys()
+	sgKeys, err := d.loadDiffKeys()
 	if err != nil {
 		return err
 	}
-	d.logger.Infof("sgMutationDiffer: %d candidate keys to verify", len(keys))
-	if len(keys) == 0 {
+	d.logger.Infof("sgMutationDiffer: %d candidate keys to verify", sgKeys.GetTotalCount())
+	if sgKeys.GetTotalCount() == 0 {
 		return d.writeOutputs()
 	}
 
@@ -113,11 +129,11 @@ func (d *SGMutationDiffer) Run() error {
 		return err
 	}
 
-	d.fetchAndDiff(keys)
+	d.fetchAndDiff(sgKeys)
 	return d.writeOutputs()
 }
 
-func (d *SGMutationDiffer) loadDiffKeys() ([]string, error) {
+func (d *SGMutationDiffer) loadDiffKeys() (SGDiffKeys, error) {
 	f, err := d.factory.OpenFile(d.diffKeysFile, os.O_RDONLY, 0, file.ReadMode)
 	if err != nil {
 		return nil, err
@@ -127,12 +143,18 @@ func (d *SGMutationDiffer) loadDiffKeys() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Reuse XDCR DiffKeysMap (map[uint32][]string) on disk; SG only uses colId 0.
-	var dk differ.DiffKeysMap
-	if err := json.Unmarshal(data, &dk); err != nil {
+	var sgKeys SGDiffKeys
+	if err := json.Unmarshal(data, &sgKeys); err != nil {
 		return nil, err
 	}
-	return dk[0], nil
+	// Reconstruct colIdMapping and colIdNames from the file.
+	d.colIdMapping = make(map[uint32]uint32, len(sgKeys))
+	d.colIdNames = make(map[uint32]string, len(sgKeys))
+	for name, g := range sgKeys {
+		d.colIdMapping[g.SrcColId] = g.TgtColId
+		d.colIdNames[g.SrcColId] = name
+	}
+	return sgKeys, nil
 }
 
 func (d *SGMutationDiffer) openAgents() error {
@@ -149,15 +171,16 @@ func (d *SGMutationDiffer) openAgents() error {
 		return fmt.Errorf("target ref: %w", err)
 	}
 
+	caps := metadata.UnitTestGetCollectionsCapability()
 	d.sourceAgent, err = differ.NewGocbcoreAgent("sgDiffer_src",
 		[]string{couchbaseConn(first(d.sourceServers))}, d.sourceBucket,
-		d.sourceAuth, d.batchSize, metadata.UnitTestGetDefaultCapability(), srcRef)
+		d.sourceAuth, d.batchSize, caps, srcRef)
 	if err != nil {
 		return fmt.Errorf("source agent: %w", err)
 	}
 	d.targetAgent, err = differ.NewGocbcoreAgent("sgDiffer_tgt",
 		[]string{couchbaseConn(first(d.targetServers))}, d.targetBucket,
-		d.targetAuth, d.batchSize, metadata.UnitTestGetDefaultCapability(), tgtRef)
+		d.targetAuth, d.batchSize, caps, tgtRef)
 	return err
 }
 
@@ -180,32 +203,34 @@ func first(s []string) string {
 	return s[0]
 }
 
-func (d *SGMutationDiffer) fetchAndDiff(keys []string) {
-	loadDistribution := utils.BalanceLoad(d.numberOfWorkers, len(keys))
+func (d *SGMutationDiffer) fetchAndDiff(sgKeys SGDiffKeys) {
 	wg := &sync.WaitGroup{}
-
-	for i := 0; i < d.numberOfWorkers; i++ {
-		lo, hi := loadDistribution[i][0], loadDistribution[i][1]
-		if lo == hi {
-			continue
-		}
-		wg.Add(1)
-		go func(slice []string) {
-			defer wg.Done()
-			for j := 0; j < len(slice); j += d.batchSize {
-				end := j + d.batchSize
-				if end > len(slice) {
-					end = len(slice)
-				}
-				d.processBatch(slice[j:end])
-				atomic.AddUint32(&d.totalProcessed, uint32(end-j))
+	for _, g := range sgKeys {
+		srcColId, tgtColId := g.SrcColId, g.TgtColId
+		loadDistribution := utils.BalanceLoad(d.numberOfWorkers, len(g.Keys))
+		for i := 0; i < d.numberOfWorkers; i++ {
+			lo, hi := loadDistribution[i][0], loadDistribution[i][1]
+			if lo == hi {
+				continue
 			}
-		}(keys[lo:hi])
+			wg.Add(1)
+			go func(slice []string, src, tgt uint32) {
+				defer wg.Done()
+				for j := 0; j < len(slice); j += d.batchSize {
+					end := j + d.batchSize
+					if end > len(slice) {
+						end = len(slice)
+					}
+					d.processBatch(slice[j:end], src, tgt)
+					atomic.AddUint32(&d.totalProcessed, uint32(end-j))
+				}
+			}(g.Keys[lo:hi], srcColId, tgtColId)
+		}
 	}
 	wg.Wait()
 }
 
-func (d *SGMutationDiffer) processBatch(keys []string) {
+func (d *SGMutationDiffer) processBatch(keys []string, srcColId, tgtColId uint32) {
 	var wg sync.WaitGroup
 	srcResults := make(map[string]*SGGetResult, len(keys))
 	tgtResults := make(map[string]*SGGetResult, len(keys))
@@ -217,7 +242,7 @@ func (d *SGMutationDiffer) processBatch(keys []string) {
 		mu.Unlock()
 	}
 
-	fetch := func(key string, agent *differ.GocbcoreAgent, resultStore map[string]*SGGetResult) {
+	fetch := func(key string, agent *differ.GocbcoreAgent, colId uint32, resultStore map[string]*SGGetResult) {
 		ops := []gocbcore.SubDocOp{
 			{Op: memd.SubDocOpType(memd.CmdSubDocGet), Flags: memd.SubdocFlag(xdcrBase.SUBDOC_FLAG_XATTR), Path: "_sync.rev"},
 		}
@@ -228,7 +253,7 @@ func (d *SGMutationDiffer) processBatch(keys []string) {
 			Key:          []byte(key),
 			Flags:        memd.SubdocDocFlagAccessDeleted,
 			Ops:          ops,
-			CollectionID: 0,
+			CollectionID: colId,
 		}, func(res *gocbcore.LookupInResult, opErr error) {
 			defer wg.Done()
 			r := &SGGetResult{Key: key}
@@ -270,8 +295,8 @@ func (d *SGMutationDiffer) processBatch(keys []string) {
 
 	for _, k := range keys {
 		wg.Add(2)
-		go fetch(k, d.sourceAgent, srcResults)
-		go fetch(k, d.targetAgent, tgtResults)
+		go fetch(k, d.sourceAgent, srcColId, srcResults)
+		go fetch(k, d.targetAgent, tgtColId, tgtResults)
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -281,14 +306,19 @@ func (d *SGMutationDiffer) processBatch(keys []string) {
 		d.logger.Warnf("sgMutationDiffer: batch timeout after %ds", d.timeout)
 	}
 
-	d.mergeBatch(keys, srcResults, tgtResults)
+	d.mergeBatch(keys, srcColId, srcResults, tgtResults)
 }
 
 // mergeBatch classifies each key based on its source and target results.
-// Exported parameter shape so unit tests can drive it directly.
-func (d *SGMutationDiffer) mergeBatch(keys []string, src, tgt map[string]*SGGetResult) {
+// srcColId is stored so results are grouped by collection in the output.
+func (d *SGMutationDiffer) mergeBatch(keys []string, srcColId uint32, src, tgt map[string]*SGGetResult) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	cr := d.resultsByCol[srcColId]
+	if cr == nil {
+		cr = newSGColResults()
+		d.resultsByCol[srcColId] = cr
+	}
 	for _, k := range keys {
 		s := src[k]
 		t := tgt[k]
@@ -304,28 +334,42 @@ func (d *SGMutationDiffer) mergeBatch(keys []string, src, tgt map[string]*SGGetR
 			continue
 		}
 		if s.Missing && !t.Missing {
-			d.missingFromSource[k] = t
+			cr.missingFromSource[k] = t
 			continue
 		}
 		if !s.Missing && t.Missing {
-			d.missingFromTarget[k] = s
+			cr.missingFromTarget[k] = s
 			continue
 		}
 		if s.Rev != t.Rev {
-			d.mismatch[k] = [2]*SGGetResult{s, t}
+			cr.mismatch[k] = [2]*SGGetResult{s, t}
 			continue
 		}
 		if d.compareAttachments && !AttachmentDigestsMatch(s.Attachments, t.Attachments) {
-			d.mismatch[k] = [2]*SGGetResult{s, t}
+			cr.mismatch[k] = [2]*SGGetResult{s, t}
 		}
 	}
 }
 
+type collectionDiff struct {
+	Mismatch          map[string][2]*SGGetResult `json:"Mismatch"`
+	MissingFromSource map[string]*SGGetResult    `json:"MissingFromSource"`
+	MissingFromTarget map[string]*SGGetResult    `json:"MissingFromTarget"`
+}
+
 func (d *SGMutationDiffer) writeOutputs() error {
-	out := map[string]interface{}{
-		"Mismatch":          d.mismatch,
-		"MissingFromSource": d.missingFromSource,
-		"MissingFromTarget": d.missingFromTarget,
+	// Structure output by collection name for human readability.
+	out := make(map[string]*collectionDiff, len(d.resultsByCol))
+	for srcColId, cr := range d.resultsByCol {
+		name := d.colIdNames[srcColId]
+		if name == "" {
+			name = fmt.Sprintf("colId_%d", srcColId)
+		}
+		out[name] = &collectionDiff{
+			Mismatch:          cr.mismatch,
+			MissingFromSource: cr.missingFromSource,
+			MissingFromTarget: cr.missingFromTarget,
+		}
 	}
 	bytes, err := json.Marshal(out)
 	if err != nil {

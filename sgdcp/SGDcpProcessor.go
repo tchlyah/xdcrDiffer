@@ -82,7 +82,7 @@ func (p *SGDcpProcessor) ProcessMutation(mut *dcp.Mutation) error {
 		rev, attachments = p.parseSyncXattr(mut.Value)
 	}
 
-	rec := SerializeSGEntry(mut.Key, mut.Seqno, deleted, rev, attachments)
+	rec := SerializeSGEntry(mut.Key, mut.Seqno, mut.ColId, deleted, rev, attachments)
 	return bucket.Write(rec)
 }
 
@@ -126,6 +126,7 @@ func (p *SGDcpProcessor) parseSyncXattr(body []byte) (string, map[string]string)
 //	[2]  keyLen
 //	[N]  key
 //	[8]  seqno
+//	[4]  colId
 //	[1]  deleted (0|1)
 //	[2]  revLen
 //	[M]  rev
@@ -135,10 +136,10 @@ func (p *SGDcpProcessor) parseSyncXattr(body []byte) (string, map[string]string)
 //	  [N] name
 //	  [2] digestLen
 //	  [N] digest
-func SerializeSGEntry(key []byte, seqno uint64, deleted bool, rev string, attachments map[string]string) []byte {
+func SerializeSGEntry(key []byte, seqno uint64, colId uint32, deleted bool, rev string, attachments map[string]string) []byte {
 	keyLen := len(key)
 	revLen := len(rev)
-	size := 2 + keyLen + 8 + 1 + 2 + revLen + 2
+	size := 2 + keyLen + 8 + 4 + 1 + 2 + revLen + 2
 	for name, dig := range attachments {
 		size += 2 + len(name) + 2 + len(dig)
 	}
@@ -150,6 +151,8 @@ func SerializeSGEntry(key []byte, seqno uint64, deleted bool, rev string, attach
 	pos += keyLen
 	binary.BigEndian.PutUint64(buf[pos:], seqno)
 	pos += 8
+	binary.BigEndian.PutUint32(buf[pos:], colId)
+	pos += 4
 	if deleted {
 		buf[pos] = 1
 	}

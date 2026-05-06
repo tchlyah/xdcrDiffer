@@ -35,7 +35,7 @@ func TestSGSerializeRoundTrip(t *testing.T) {
 		"thumb.png":  "sha1-abc",
 		"avatar.jpg": "sha1-def",
 	}
-	rec := sgdcp.SerializeSGEntry([]byte("doc-1"), 42, false, "3-rev-abc", atts)
+	rec := sgdcp.SerializeSGEntry([]byte("doc-1"), 42, 0, false, "3-rev-abc", atts)
 
 	r := bytes.NewReader(rec)
 	entry, err := ReadSGEntry(makeReadOp(r), hlv.DocumentSourceId(""))
@@ -52,7 +52,7 @@ func TestSGSerializeRoundTrip(t *testing.T) {
 
 func TestSGSerializeRoundTrip_Deleted_NoRev(t *testing.T) {
 	a := assert.New(t)
-	rec := sgdcp.SerializeSGEntry([]byte("k"), 7, true, "", nil)
+	rec := sgdcp.SerializeSGEntry([]byte("k"), 7, 0, true, "", nil)
 
 	r := bytes.NewReader(rec)
 	entry, err := ReadSGEntry(makeReadOp(r), hlv.DocumentSourceId(""))
@@ -131,9 +131,9 @@ func TestSGEntry_Diff_Attachments(t *testing.T) {
 func TestSGLoader_RoundTripMultiple(t *testing.T) {
 	a := assert.New(t)
 
-	rec1 := sgdcp.SerializeSGEntry([]byte("alpha"), 1, false, "1-aaa", nil)
-	rec2 := sgdcp.SerializeSGEntry([]byte("bravo"), 2, true, "", nil)
-	rec3 := sgdcp.SerializeSGEntry([]byte("charlie"), 3, false, "5-ccc", map[string]string{"x": "h"})
+	rec1 := sgdcp.SerializeSGEntry([]byte("alpha"), 1, 0, false, "1-aaa", nil)
+	rec2 := sgdcp.SerializeSGEntry([]byte("bravo"), 2, 0, true, "", nil)
+	rec3 := sgdcp.SerializeSGEntry([]byte("charlie"), 3, 0, false, "5-ccc", map[string]string{"x": "h"})
 
 	combined := append(append(rec1, rec2...), rec3...)
 	r := bytes.NewReader(combined)
@@ -157,10 +157,9 @@ func TestSGLoader_RoundTripMultiple(t *testing.T) {
 func TestSGMutationDiffer_MergeBatch(t *testing.T) {
 	a := assert.New(t)
 
+	const testColId = uint32(0)
 	d := &SGMutationDiffer{
-		mismatch:           make(map[string][2]*SGGetResult),
-		missingFromSource:  make(map[string]*SGGetResult),
-		missingFromTarget:  make(map[string]*SGGetResult),
+		resultsByCol:       make(map[uint32]*sgColResults),
 		mu:                 sync.Mutex{},
 		compareAttachments: false,
 		logger:             testLogger,
@@ -187,13 +186,15 @@ func TestSGMutationDiffer_MergeBatch(t *testing.T) {
 		"k_no_result":    {Key: "k_no_result", Rev: "1-x"},
 	}
 
-	d.mergeBatch(keys, src, tgt)
+	d.mergeBatch(keys, testColId, src, tgt)
 
-	a.Contains(d.missingFromSource, "k_missing_src")
-	a.Contains(d.missingFromTarget, "k_missing_tgt")
-	a.Contains(d.mismatch, "k_rev_diff")
-	a.NotContains(d.mismatch, "k_match")
-	a.NotContains(d.mismatch, "k_both_missing")
+	cr := d.resultsByCol[testColId]
+	a.NotNil(cr)
+	a.Contains(cr.missingFromSource, "k_missing_src")
+	a.Contains(cr.missingFromTarget, "k_missing_tgt")
+	a.Contains(cr.mismatch, "k_rev_diff")
+	a.NotContains(cr.mismatch, "k_match")
+	a.NotContains(cr.mismatch, "k_both_missing")
 	a.Contains(d.keysWithError, "k_err")
 	a.Contains(d.keysWithError, "k_no_result")
 }

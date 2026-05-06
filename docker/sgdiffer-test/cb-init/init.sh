@@ -1,6 +1,6 @@
 #!/bin/bash
-# CB init: create travel-sample-isgr bucket, sync_gateway RBAC user,
-# and set alternate address so DCP works from the host.
+# CB init: create travel-sample-isgr bucket + inventory scope/collections,
+# sync_gateway RBAC user, and set alternate address so DCP works from the host.
 set -euo pipefail
 
 CB_URL="http://couchbase:8091"
@@ -62,6 +62,34 @@ else
   done
   echo "Bucket ready."
 fi
+
+echo ""
+echo "=== Creating inventory scope in ${BUCKET} ==="
+SCOPES_URL="${CB_URL}/pools/default/buckets/${BUCKET}/scopes"
+if curl -sf -u "${CB_USER}:${CB_PASS}" "${SCOPES_URL}" \
+    | grep -q '"inventory"' 2>/dev/null; then
+  echo "  inventory scope already exists, skipping"
+else
+  curl_check "inventory-scope" "200" \
+    -u "${CB_USER}:${CB_PASS}" \
+    -X POST "${SCOPES_URL}" \
+    -d "name=inventory"
+fi
+
+echo ""
+echo "=== Creating inventory collections in ${BUCKET} ==="
+COLS_URL="${SCOPES_URL}/inventory/collections"
+for col in airline airport route landmark hotel; do
+  if curl -sf -u "${CB_USER}:${CB_PASS}" "${SCOPES_URL}" \
+      | grep -q "\"${col}\"" 2>/dev/null; then
+    echo "  collection inventory.${col} already exists, skipping"
+  else
+    curl_check "col-${col}" "200" \
+      -u "${CB_USER}:${CB_PASS}" \
+      -X POST "${COLS_URL}" \
+      -d "name=${col}"
+  fi
+done
 
 echo ""
 echo "=== Creating sync_gateway RBAC user ==="

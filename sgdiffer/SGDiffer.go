@@ -21,6 +21,35 @@ import (
 	fdp "github.com/couchbase/xdcrDiffer/fileDescriptorPool"
 )
 
+// SGDiffKeyGroup is one collection's candidate diff keys as written to the diffKeys file.
+type SGDiffKeyGroup struct {
+	SrcColId uint32   `json:"srcColId"`
+	TgtColId uint32   `json:"tgtColId"`
+	Keys     []string `json:"keys"`
+}
+
+// SGDiffKeys is the on-disk diffKeys format: collectionName → key group.
+// Replaces the raw differ.DiffKeysMap so output files carry human-readable names.
+type SGDiffKeys map[string]SGDiffKeyGroup
+
+// ToColIdMapping extracts the srcColId → tgtColId mapping from the key groups.
+func (s SGDiffKeys) ToColIdMapping() map[uint32]uint32 {
+	m := make(map[uint32]uint32, len(s))
+	for _, g := range s {
+		m[g.SrcColId] = g.TgtColId
+	}
+	return m
+}
+
+// GetTotalCount returns the total number of keys across all collections.
+func (s SGDiffKeys) GetTotalCount() int {
+	n := 0
+	for _, g := range s {
+		n += len(g.Keys)
+	}
+	return n
+}
+
 // SGEntry holds the minimal SG metadata needed for pre-4.0 rev comparison.
 //
 // Why CurrentRev is sufficient as a body fingerprint pre-4.0:
@@ -30,6 +59,7 @@ type SGEntry struct {
 	Key         string
 	CurrentRev  string
 	Seqno       uint64
+	ColId       uint32
 	Deleted     bool
 	Attachments map[string]string
 }
@@ -37,7 +67,7 @@ type SGEntry struct {
 // DiffableEntry implementation
 func (e *SGEntry) GetKey() string   { return e.Key }
 func (e *SGEntry) GetSeqno() uint64 { return e.Seqno }
-func (e *SGEntry) GetColId() uint32 { return 0 }
+func (e *SGEntry) GetColId() uint32 { return e.ColId }
 func (e *SGEntry) IsMutation() bool { return !e.Deleted }
 
 func (e *SGEntry) Diff(other differ.DiffableEntry) (int, bool) {
@@ -93,6 +123,10 @@ func ReadSGEntry(readOp fdp.FileOp, _ hlv.DocumentSourceId) (differ.DiffableEntr
 	if err != nil {
 		return nil, err
 	}
+	colIdBytes, err := readBytes(readOp, 4, "colId")
+	if err != nil {
+		return nil, err
+	}
 	delByte, err := readBytes(readOp, 1, "deleted")
 	if err != nil {
 		return nil, err
@@ -139,6 +173,7 @@ func ReadSGEntry(readOp fdp.FileOp, _ hlv.DocumentSourceId) (differ.DiffableEntr
 		Key:         string(key),
 		CurrentRev:  string(revBytes),
 		Seqno:       binary.BigEndian.Uint64(seqBytes),
+		ColId:       binary.BigEndian.Uint32(colIdBytes),
 		Deleted:     delByte[0] != 0,
 		Attachments: atts,
 	}, nil

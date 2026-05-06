@@ -68,14 +68,14 @@ func sgArgParse() {
 	flag.StringVar(&sgOpts.sourceBucket, "sourceBucket", "", "source bucket")
 	flag.StringVar(&sgOpts.sourceUser, "sourceUser", "", "source username")
 	flag.StringVar(&sgOpts.sourcePassword, "sourcePassword", "", "source password")
-	flag.StringVar(&sgOpts.sourceScope, "sourceScope", "_default", "source scope (default: _default)")
-	flag.StringVar(&sgOpts.sourceCollection, "sourceCollection", "_default", "source collection (default: _default)")
+	flag.StringVar(&sgOpts.sourceScope, "sourceScope", "_default", "source scope")
+	flag.StringVar(&sgOpts.sourceCollection, "sourceCollection", "", "source collection (omit to stream all collections in the scope)")
 	flag.StringVar(&sgOpts.targetURL, "targetURL", "", "target ns_server URL host:port")
 	flag.StringVar(&sgOpts.targetBucket, "targetBucket", "", "target bucket")
 	flag.StringVar(&sgOpts.targetUser, "targetUser", "", "target username")
 	flag.StringVar(&sgOpts.targetPassword, "targetPassword", "", "target password")
-	flag.StringVar(&sgOpts.targetScope, "targetScope", "_default", "target scope (default: _default)")
-	flag.StringVar(&sgOpts.targetCollection, "targetCollection", "_default", "target collection (default: _default)")
+	flag.StringVar(&sgOpts.targetScope, "targetScope", "_default", "target scope")
+	flag.StringVar(&sgOpts.targetCollection, "targetCollection", "", "target collection (omit to stream all collections in the scope)")
 	flag.BoolVar(&sgOpts.compareAttachments, "compareAttachments", false, "compare _sync attachment digests")
 	flag.IntVar(&sgOpts.numberOfWorkers, "numberOfWorkers", 10, "number of parallel DCP/diff workers")
 	flag.IntVar(&sgOpts.numberOfBins, "numberOfBins", 10, "file bins per vbucket")
@@ -150,19 +150,36 @@ func main() {
 
 	caps := metadata.UnitTestGetCollectionsCapability()
 
-	srcColID, err := lookupCollectionID(sgOpts.sourceURL, sgOpts.sourceBucket, sgOpts.sourceUser, sgOpts.sourcePassword, sgOpts.sourceScope, sgOpts.sourceCollection)
+	srcColsByName, err := resolveCollectionIDs(sgOpts.sourceURL, sgOpts.sourceBucket, sgOpts.sourceUser, sgOpts.sourcePassword, sgOpts.sourceScope, sgOpts.sourceCollection)
 	if err != nil {
 		logger.Errorf("source collection lookup %s.%s: %v", sgOpts.sourceScope, sgOpts.sourceCollection, err)
 		os.Exit(1)
 	}
-	tgtColID, err := lookupCollectionID(sgOpts.targetURL, sgOpts.targetBucket, sgOpts.targetUser, sgOpts.targetPassword, sgOpts.targetScope, sgOpts.targetCollection)
+	tgtColsByName, err := resolveCollectionIDs(sgOpts.targetURL, sgOpts.targetBucket, sgOpts.targetUser, sgOpts.targetPassword, sgOpts.targetScope, sgOpts.targetCollection)
 	if err != nil {
 		logger.Errorf("target collection lookup %s.%s: %v", sgOpts.targetScope, sgOpts.targetCollection, err)
 		os.Exit(1)
 	}
-	logger.Infof("source collection %s.%s uid=%d, target collection %s.%s uid=%d",
-		sgOpts.sourceScope, sgOpts.sourceCollection, srcColID,
-		sgOpts.targetScope, sgOpts.targetCollection, tgtColID)
+
+	// colIdMapping: srcUID → tgtUID (joined by collection name)
+	colIdMapping := make(map[uint32]uint32, len(srcColsByName))
+	filesDifferMapping := make(map[uint32][]uint32, len(srcColsByName))
+	srcColIDs := make([]uint32, 0, len(srcColsByName))
+	tgtColIDs := make([]uint32, 0, len(tgtColsByName))
+	for name, srcUID := range srcColsByName {
+		srcColIDs = append(srcColIDs, srcUID)
+		if tgtUID, ok := tgtColsByName[name]; ok {
+			colIdMapping[srcUID] = tgtUID
+			filesDifferMapping[srcUID] = []uint32{tgtUID}
+		}
+	}
+	for _, tgtUID := range tgtColsByName {
+		tgtColIDs = append(tgtColIDs, tgtUID)
+	}
+
+	logger.Infof("source scope=%s collections=%v", sgOpts.sourceScope, srcColsByName)
+	logger.Infof("target scope=%s collections=%v", sgOpts.targetScope, tgtColsByName)
+	logger.Infof("collection id mapping (srcUID→tgtUID): %v", colIdMapping)
 
 	srcFH := fh.NewFileHandler(srcDir, base.TraditionalNumberOfVbuckets, sgOpts.numberOfBins, base.BucketBufferCapacity, false, logger, factory)
 	tgtFH := fh.NewFileHandler(tgtDir, base.TraditionalNumberOfVbuckets, sgOpts.numberOfBins, base.BucketBufferCapacity, false, logger, factory)
@@ -180,12 +197,12 @@ func main() {
 	srcDriver := dcp.NewDcpDriver(logger, base.SourceClusterName, sgOpts.sourceURL, sgOpts.sourceBucket, srcRef,
 		sgOpts.checkpointDir, "", "", 1, sgOpts.numberOfWorkers, sgOpts.numberOfBins, base.DcpHandlerChanSize,
 		bucketOpTimeout, base.MaxNumOfGetStatsRetry, getStatsRetryInterval, getStatsMaxBackoff,
-		base.CheckpointInterval, errChan, wg, true, nil, caps, []uint32{srcColID}, nil, xUtils,
+		base.CheckpointInterval, errChan, wg, true, nil, caps, srcColIDs, nil, xUtils,
 		nil, 0, xdcrBase.FilterExpDelNone, nil, base.TraditionalNumberOfVbuckets, factory, srcProc)
 	tgtDriver := dcp.NewDcpDriver(logger, base.TargetClusterName, sgOpts.targetURL, sgOpts.targetBucket, tgtRef,
 		sgOpts.checkpointDir, "", "", 1, sgOpts.numberOfWorkers, sgOpts.numberOfBins, base.DcpHandlerChanSize,
 		bucketOpTimeout, base.MaxNumOfGetStatsRetry, getStatsRetryInterval, getStatsMaxBackoff,
-		base.CheckpointInterval, errChan, wg, true, nil, caps, []uint32{tgtColID}, nil, xUtils,
+		base.CheckpointInterval, errChan, wg, true, nil, caps, tgtColIDs, nil, xUtils,
 		nil, 0, xdcrBase.FilterExpDelNone, nil, base.TraditionalNumberOfVbuckets, factory, tgtProc)
 
 	if err := srcDriver.Start(); err != nil {
@@ -199,15 +216,15 @@ func main() {
 	wg.Wait()
 
 	logger.Infof("sgDiffer: DCP capture complete, running file diff")
-	diffKeys, err := runFileDiff(srcDir, tgtDir, factory, logger)
+	diffKeysByCol, err := runFileDiff(srcDir, tgtDir, filesDifferMapping, factory, logger)
 	if err != nil {
 		logger.Errorf("file diff: %v", err)
 		os.Exit(1)
 	}
-	logger.Infof("sgDiffer: file diff produced %d candidate keys", len(diffKeys))
+	logger.Infof("sgDiffer: file diff produced %d candidate keys", diffKeysByCol.GetTotalCount())
 
 	diffKeysFile := fileDiffDir + base.FileDirDelimiter + base.DiffKeysFileName + factory.GetSuffix()
-	if err := writeDiffKeys(diffKeysFile, diffKeys, factory); err != nil {
+	if err := writeDiffKeys(diffKeysFile, diffKeysByCol, srcColsByName, colIdMapping, factory); err != nil {
 		logger.Errorf("write diff keys: %v", err)
 		os.Exit(1)
 	}
@@ -224,61 +241,115 @@ func main() {
 	logger.Infof("sgDiffer complete. Results in %v", mutationDir)
 }
 
-// lookupCollectionID queries the CB REST API to resolve a scope.collection name pair
-// to the uint32 collection UID used by the DCP filter.
-func lookupCollectionID(nsServerURL, bucket, user, password, scopeName, collectionName string) (uint32, error) {
-	url := fmt.Sprintf("http://%s/pools/default/buckets/%s/scopes", nsServerURL, bucket)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+// resolveCollectionIDs returns name→UID for the requested scope/collections.
+// If collectionName is non-empty, returns a single-entry map for that collection.
+// If collectionName is empty, returns all collections in the scope.
+func resolveCollectionIDs(nsServerURL, bucket, user, password, scopeName, collectionName string) (map[string]uint32, error) {
+	manifest, err := fetchScopeManifest(nsServerURL, bucket, user, password)
 	if err != nil {
-		return 0, err
-	}
-	req.SetBasicAuth(user, password)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("GET %s returned %d", url, resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, err
-	}
-	var manifest struct {
-		Scopes []struct {
-			Name        string `json:"name"`
-			Collections []struct {
-				Name string `json:"name"`
-				UID  string `json:"uid"`
-			} `json:"collections"`
-		} `json:"scopes"`
-	}
-	if err := json.Unmarshal(body, &manifest); err != nil {
-		return 0, err
+		return nil, err
 	}
 	for _, s := range manifest.Scopes {
 		if s.Name != scopeName {
 			continue
 		}
-		for _, c := range s.Collections {
-			if c.Name != collectionName {
-				continue
+		if collectionName != "" {
+			for _, c := range s.Collections {
+				if c.Name != collectionName {
+					continue
+				}
+				uid, err := parseUID(c.UID)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]uint32{c.Name: uid}, nil
 			}
-			uid, err := strconv.ParseUint(c.UID, 16, 32)
-			if err != nil {
-				return 0, fmt.Errorf("parse uid %q: %w", c.UID, err)
-			}
-			return uint32(uid), nil
+			return nil, fmt.Errorf("collection %s.%s not found in bucket %s", scopeName, collectionName, bucket)
 		}
+		result := make(map[string]uint32, len(s.Collections))
+		for _, c := range s.Collections {
+			uid, err := parseUID(c.UID)
+			if err != nil {
+				return nil, err
+			}
+			result[c.Name] = uid
+		}
+		if len(result) == 0 {
+			return nil, fmt.Errorf("scope %s has no collections in bucket %s", scopeName, bucket)
+		}
+		return result, nil
 	}
-	return 0, fmt.Errorf("collection %s.%s not found in bucket %s", scopeName, collectionName, bucket)
+	return nil, fmt.Errorf("scope %s not found in bucket %s", scopeName, bucket)
 }
 
-// runFileDiff iterates per-vb / per-bin SGEntry files, calls FilesDiffer with
-// the SG entry reader, and returns the union of diff keys.
-func runFileDiff(srcDir, tgtDir string, factory *file.Factory, logger *xdcrLog.CommonLogger) ([]string, error) {
-	allKeys := map[string]struct{}{}
+type scopeManifest struct {
+	Scopes []struct {
+		Name        string `json:"name"`
+		Collections []struct {
+			Name string `json:"name"`
+			UID  string `json:"uid"`
+		} `json:"collections"`
+	} `json:"scopes"`
+}
+
+func fetchScopeManifest(nsServerURL, bucket, user, password string) (*scopeManifest, error) {
+	url := fmt.Sprintf("http://%s/pools/default/buckets/%s/scopes", nsServerURL, bucket)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(user, password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s returned %d", url, resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var m scopeManifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func parseUID(hex string) (uint32, error) {
+	uid, err := strconv.ParseUint(hex, 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("parse uid %q: %w", hex, err)
+	}
+	return uint32(uid), nil
+}
+
+// runFileDiff iterates per-vb / per-bin SGEntry files, diffs them using the
+// provided collectionMapping (srcColId → [tgtColId]), and returns a DiffKeysMap
+// keyed by srcColId containing all candidate diff keys.
+func runFileDiff(srcDir, tgtDir string, collectionMapping map[uint32][]uint32, factory *file.Factory, logger *xdcrLog.CommonLogger) (differ.DiffKeysMap, error) {
+	// Reverse mapping needed to re-key tgtDiff entries under their srcColId.
+	tgtToSrc := make(map[uint32]uint32, len(collectionMapping))
+	for srcUID, tgtUIDs := range collectionMapping {
+		for _, tgtUID := range tgtUIDs {
+			tgtToSrc[tgtUID] = srcUID
+		}
+	}
+
+	result := make(differ.DiffKeysMap)
+	seen := make(map[uint32]map[string]struct{}) // dedup per colId
+	addKey := func(colId uint32, k string) {
+		if seen[colId] == nil {
+			seen[colId] = map[string]struct{}{}
+		}
+		if _, ok := seen[colId][k]; !ok {
+			seen[colId][k] = struct{}{}
+			result[colId] = append(result[colId], k)
+		}
+	}
+
 	var vbno uint16
 	for vbno = 0; vbno < base.TraditionalNumberOfVbuckets; vbno++ {
 		for bin := 0; bin < sgOpts.numberOfBins; bin++ {
@@ -287,7 +358,7 @@ func runFileDiff(srcDir, tgtDir string, factory *file.Factory, logger *xdcrLog.C
 			if !pairExists(srcFile, tgtFile) {
 				continue
 			}
-			fd, err := differ.NewFilesDifferWithReader(srcFile, tgtFile, nil, nil, nil, logger, factory, sgdiffer.ReadSGEntry)
+			fd, err := differ.NewFilesDifferWithReader(srcFile, tgtFile, collectionMapping, nil, nil, logger, factory, sgdiffer.ReadSGEntry)
 			if err != nil {
 				logger.Warnf("vb %v bin %v: open differ failed: %v", vbno, bin, err)
 				continue
@@ -297,23 +368,20 @@ func runFileDiff(srcDir, tgtDir string, factory *file.Factory, logger *xdcrLog.C
 				logger.Warnf("vb %v bin %v: diff failed: %v", vbno, bin, err)
 				continue
 			}
-			for _, keys := range srcDiff {
+			for srcColId, keys := range srcDiff {
 				for _, k := range keys {
-					allKeys[k] = struct{}{}
+					addKey(srcColId, k)
 				}
 			}
-			for _, keys := range tgtDiff {
+			for tgtColId, keys := range tgtDiff {
+				srcColId := tgtToSrc[tgtColId]
 				for _, k := range keys {
-					allKeys[k] = struct{}{}
+					addKey(srcColId, k)
 				}
 			}
 		}
 	}
-	out := make([]string, 0, len(allKeys))
-	for k := range allKeys {
-		out = append(out, k)
-	}
-	return out, nil
+	return result, nil
 }
 
 func pairExists(a, b string) bool {
@@ -326,11 +394,26 @@ func pairExists(a, b string) bool {
 	return true
 }
 
-// writeDiffKeys writes a {0: [keys...]} map to disk so SGMutationDiffer can read it
-// using the existing differ.DiffKeysMap unmarshal path.
-func writeDiffKeys(path string, keys []string, factory *file.Factory) error {
-	dk := differ.DiffKeysMap{0: keys}
-	bytes, err := json.Marshal(dk)
+// writeDiffKeys serializes diff keys as SGDiffKeys (collectionName → {srcColId, tgtColId, keys}).
+func writeDiffKeys(path string, dk differ.DiffKeysMap, colsByName map[string]uint32, colIdMapping map[uint32]uint32, factory *file.Factory) error {
+	// Invert colsByName to get srcColId → name.
+	nameByColId := make(map[uint32]string, len(colsByName))
+	for name, uid := range colsByName {
+		nameByColId[uid] = name
+	}
+	sgKeys := make(sgdiffer.SGDiffKeys, len(dk))
+	for srcColId, keys := range dk {
+		name := nameByColId[srcColId]
+		if name == "" {
+			name = fmt.Sprintf("colId_%d", srcColId)
+		}
+		sgKeys[name] = sgdiffer.SGDiffKeyGroup{
+			SrcColId: srcColId,
+			TgtColId: colIdMapping[srcColId],
+			Keys:     keys,
+		}
+	}
+	bytes, err := json.Marshal(sgKeys)
 	if err != nil {
 		return err
 	}
