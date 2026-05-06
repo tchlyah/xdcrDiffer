@@ -27,6 +27,8 @@ SG 3.3.x supports one named scope per database — hence the two-database-pair d
   go build -o sgdiff-bin ./cmd/sgDiffer
   ```
 
+The `runSGDiffer.sh` wrapper script at the repo root handles flag wiring, output directory setup, and logging.
+
 ## Start
 
 ```sh
@@ -45,33 +47,62 @@ Both init containers must exit successfully before running sgDiffer.
 
 Wait ~60s after `sgw-init` finishes for ISGR to replicate documents.
 
+Use `runSGDiffer.sh` from the repo root (handles binary lookup, output dirs, logging):
+
 **Diff `_default._default` scope:**
 ```sh
-./sgdiff-bin \
-  -sourceURL localhost:8091 -sourceBucket travel-sample \
-  -sourceUser Administrator -sourcePassword password \
-  -sourceScope _default -sourceCollection _default \
-  -targetURL localhost:8091 -targetBucket travel-sample-isgr \
-  -targetUser Administrator -targetPassword password \
-  -targetScope _default -targetCollection _default
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope _default --sourceCollection _default \
+  --targetScope _default --targetCollection _default \
+  -o outputs -c -w 10 -b 10 --timeout 60 --batchSize 100
 ```
 
 **Diff entire `inventory` scope (all 5 collections):**
 ```sh
-./sgdiff-bin \
-  -sourceURL localhost:8091 -sourceBucket travel-sample \
-  -sourceUser Administrator -sourcePassword password \
-  -sourceScope inventory \
-  -targetURL localhost:8091 -targetBucket travel-sample-isgr \
-  -targetUser Administrator -targetPassword password \
-  -targetScope inventory
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope inventory --targetScope inventory \
+  -o outputs -c -w 10 -b 10 --timeout 60 --batchSize 100
 ```
 
-Omitting `-sourceCollection`/`-targetCollection` streams all collections in the specified scope. To target a single collection, add `-sourceCollection airline` (for example).
+**Diff a single collection:**
+```sh
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope inventory --sourceCollection airline \
+  --targetScope inventory --targetCollection airline \
+  -o outputs -c -w 10 -b 10 --timeout 60 --batchSize 100
+```
+
+Flag reference:
+
+| Flag | Description |
+|---|---|
+| `-S` | Source ns_server `host:port` |
+| `-s` | Source bucket |
+| `-U` / `-P` | Source username / password |
+| `-T` | Target ns_server `host:port` |
+| `-t` | Target bucket |
+| `-V` / `-Q` | Target username / password |
+| `--sourceScope` / `--targetScope` | Scope to diff (default: `_default`) |
+| `--sourceCollection` / `--targetCollection` | Single collection filter (omit for all in scope) |
+| `-o` | Output directory (default: `outputs`) |
+| `-c` | Clear output directory before run |
+| `-d` | Enable debug logging |
+| `-a` | Compare attachment digests |
+| `-w` | Number of workers (default: 10) |
+| `-b` | Number of file bins (default: 10) |
+| `--timeout` | Verify GET timeout in seconds (default: 60) |
+| `--batchSize` | Mutation verify batch size (default: 100) |
 
 A scope filter is required — without it, the DCP stream covers all seqnos across all collections and the source phase stalls on high-seqno vbuckets.
 
-Results are written to `outputs/sg-mutationDiff/`.
+Results are written to `<outputDir>/sg-mutationDiff/` and `<outputDir>/sg-fileDiff/`.
+Log is written to `<outputDir>/sgDiffer.log`.
 
 ## ISGR control
 
@@ -118,14 +149,14 @@ To test that sgDiffer catches a real mismatch:
    # Target rev
    curl -s "http://localhost:4985/ts-isgr/airline_10" | grep '"rev"'
    ```
-4. Clean old outputs and run sgDiffer:
+4. Run sgDiffer (`-c` clears old outputs automatically):
    ```sh
-   rm -rf outputs/
-   ./sgdiff-bin \
-     -sourceURL localhost:8091 -sourceBucket travel-sample \
-     -sourceUser Administrator -sourcePassword password \
-     -targetURL localhost:8091 -targetBucket travel-sample-isgr \
-     -targetUser Administrator -targetPassword password
+   ./runSGDiffer.sh \
+     -S localhost:8091 -s travel-sample      -U Administrator -P password \
+     -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+     --sourceScope _default --sourceCollection _default \
+     --targetScope _default --targetCollection _default \
+     -o outputs -c
    ```
 5. Results in `outputs/sg-mutationDiff/` — `airline_10` should appear as a mismatch.
 6. Start ISGR again when done.

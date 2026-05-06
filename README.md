@@ -23,6 +23,12 @@ If an XDCR is ongoing, it is quite possible that the tool will show documents as
     * [Collection Mapping](#collection-mapping)
     * [Collection Migration Debugging](#collection-migration-debugging)
         + [How to interpret multi-target migration differ result](#how-to-interpret-multi-target-migration-differ-result)
+- [SGDiffer — Inter-Sync-Gateway Replication Differ](#sgdiffer--inter-sync-gateway-replication-differ)
+    * [SGDiffer Prerequisites](#sgdiffer-prerequisites)
+    * [Building sgDiffer](#building-sgdiffer)
+    * [runSGDiffer](#runsgdiffer)
+    * [SGDiffer Process Flow](#sgdiffer-process-flow)
+    * [SGDiffer Output](#sgdiffer-output)
 - [Detailed Q&A's](#detailed-qas)
 - [Known Limitations](#known-limitations)
 - [License](#license)
@@ -233,6 +239,82 @@ $ jsonpp outputs/mutationDiff/mutationMigrationDetails | head -n 30
 
 In the above example, a document named `512_brewing_company` had passed migration filters 0 and 1, and has been replicated to the corresponding target collections of `S3.col3` and `S3.col1`.
 
+
+## SGDiffer — Inter-Sync-Gateway Replication Differ
+
+`sgDiffer` compares two Couchbase buckets that are kept in sync via Inter-Sync-Gateway Replication (ISGR). Instead of comparing raw document bodies, it compares `_sync.rev` values stored in the `_sync` xattr by Sync Gateway — the field ISGR uses to track replication state. This makes it the correct tool for diagnosing divergence between two SGW-managed buckets pre-SG-4.0.
+
+If ISGR is ongoing, documents may appear different due to in-flight replication. sgDiffer performs a second verification round (subdoc GET of `_sync.rev`) to eliminate false positives.
+
+### SGDiffer Prerequisites
+
+- Couchbase Server 7.1+, Sync Gateway 3.x
+- Go 1.24+
+
+### Building sgDiffer
+
+```sh
+go build -o sgdiff-bin ./cmd/sgDiffer
+```
+
+### runSGDiffer
+
+`runSGDiffer.sh` is the preferred entry point. It handles binary lookup, output directory creation, and logging.
+
+**Diff `_default._default` scope:**
+```sh
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope _default --sourceCollection _default \
+  --targetScope _default --targetCollection _default \
+  -o outputs -c
+```
+
+**Diff an entire named scope (all collections):**
+```sh
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope inventory --targetScope inventory \
+  -o outputs -c
+```
+
+**Diff a single collection:**
+```sh
+./runSGDiffer.sh \
+  -S localhost:8091 -s travel-sample      -U Administrator -P password \
+  -T localhost:8091 -t travel-sample-isgr -V Administrator -Q password \
+  --sourceScope inventory --sourceCollection airline \
+  --targetScope inventory --targetCollection airline \
+  -o outputs -c
+```
+
+Key flags: `-c` clears outputs before run, `-d` enables debug logging, `-a` compares attachment digests, `--timeout` / `--batchSize` tune the verify phase. Run `./runSGDiffer.sh --help` for the full flag reference.
+
+A scope filter (`--sourceScope`) is required — without it the DCP stream covers all seqnos across all collections and the source phase stalls.
+
+A Docker Compose environment for local testing (Couchbase Server + Sync Gateway + ISGR) is provided under `docker/sgdiffer-test/`. See [docker/sgdiffer-test/README.md](docker/sgdiffer-test/README.md).
+
+### SGDiffer Process Flow
+
+1. Resolve collection UIDs from the CB manifest for both source and target buckets
+2. Stream source and target buckets via DCP (collection-scoped) — extracts `_sync.rev` from each document's `_sync` xattr
+3. Diff per-vbucket files to identify candidate mismatches (rev differs or document missing from one side)
+4. Verify candidates with subdoc GET of `_sync.rev` against both clusters to rule out in-flight false positives
+
+### SGDiffer Output
+
+Results are written under `<outputDir>/`:
+
+| Path | Contents |
+|---|---|
+| `sg-fileDiff/diffKeys` | Candidate keys per collection: `{"airline": {"srcColId": 8, "tgtColId": 12, "keys": [...]}}` |
+| `sg-mutationDiff/mutationDiff` | Verified results per collection: `{"airline": {"Mismatch": {...}, "MissingFromSource": {...}, "MissingFromTarget": {...}}}` |
+| `sg-mutationDiff/diffErrorKeys` | Keys that could not be verified (GET errors / timeouts) |
+| `sgDiffer.log` | Full run log |
+
+If there are no differences, `Mismatch`, `MissingFromSource`, and `MissingFromTarget` will all be empty maps. Each mismatch entry contains the `_sync.rev` seen on each side, making it straightforward to confirm whether ISGR has propagated the latest revision.
 
 ## Detailed Q&A's
 > Does the tool just match keys or the values of documents as well?
