@@ -53,6 +53,8 @@ Optional flags:
   -b <n>                          number of bins (default: 10)
   --timeout <s>                   verify GET timeout seconds (default: 60)
   --batchSize <n>                 mutation verify batch size (default: 100)
+  --networkType <t>               gocbcore network: auto|default|external (default: auto).
+                                  Use 'external' for Couchbase under Docker Desktop on macOS.
   --help                          show this help
 
 Examples:
@@ -89,6 +91,7 @@ numberOfWorkers=10
 numberOfBins=10
 timeout=60
 batchSize=100
+networkType=auto
 
 # Long-option passthrough state
 while [[ $# -gt 0 ]]; do
@@ -113,6 +116,7 @@ while [[ $# -gt 0 ]]; do
 	-b) numberOfBins="$2"; shift 2 ;;
 	--timeout)   timeout="$2";   shift 2 ;;
 	--batchSize) batchSize="$2"; shift 2 ;;
+	--networkType) networkType="$2"; shift 2 ;;
 	--help|-h) printHelp; exit 0 ;;
 	*) echo "Unknown option: $1" >&2; printHelp; exit 1 ;;
 	esac
@@ -160,6 +164,7 @@ args=(
 	-numberOfBins     "$numberOfBins"
 	-timeout          "$timeout"
 	-mutationDifferBatchSize "$batchSize"
+	-networkType      "$networkType"
 )
 [[ -n "$sourceCollection" ]] && args+=(-sourceCollection "$sourceCollection")
 [[ -n "$targetCollection" ]] && args+=(-targetCollection "$targetCollection")

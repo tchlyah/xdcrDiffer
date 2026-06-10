@@ -92,7 +92,7 @@ func (f *GocbcoreDCPFeed) setupDCPAgentConfig(authMech interface{}, collections 
 			ConnectTimeout: f.SetupTimeout,
 		},
 		CompressionConfig: gocbcore.CompressionConfig{Enabled: true},
-		IoConfig:          gocbcore.IoConfig{UseCollections: collections},
+		IoConfig:          gocbcore.IoConfig{UseCollections: collections, NetworkType: base.NetworkType},
 		HTTPConfig:        gocbcore.HTTPConfig{ConnectTimeout: f.SetupTimeout},
 	}
 

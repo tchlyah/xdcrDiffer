@@ -85,7 +85,7 @@ func (a *GocbcoreAgent) setupAgentConfig(authIn interface{}, capability metadata
 		},
 		CompressionConfig: gocbcore.CompressionConfig{Enabled: true},
 		HTTPConfig:        gocbcore.HTTPConfig{ConnectTimeout: a.SetupTimeout},
-		IoConfig:          gocbcore.IoConfig{UseCollections: capability.HasCollectionSupport()},
+		IoConfig:          gocbcore.IoConfig{UseCollections: capability.HasCollectionSupport(), NetworkType: base.NetworkType},
 	}, nil
 }
 

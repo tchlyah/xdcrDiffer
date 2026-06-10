@@ -638,7 +638,7 @@ func (cm *CheckpointManager) initializeBucket() (err error) {
 			Auth:              authProvider,
 			AuthMechanisms:    base.ScramShaAuth,
 		},
-		IoConfig: gocbcore.IoConfig{UseCollections: cm.dcpDriver.capabilities.HasCollectionSupport()},
+		IoConfig: gocbcore.IoConfig{UseCollections: cm.dcpDriver.capabilities.HasCollectionSupport(), NetworkType: base.NetworkType},
 	}
 
 	agent, err := gocbcore.CreateAgent(agentConfig)

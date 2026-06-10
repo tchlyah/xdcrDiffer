@@ -12,6 +12,7 @@ package dcp
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,6 +248,20 @@ func initializeBucketWithSecurity(dcpDriver *DcpDriver, kvVbMap map[string][]uin
 	for k, _ := range kvVbMap {
 		bucketConnStr = k
 		break
+	}
+
+	// kvVbMap keys carry the node's advertised KV address, which may be an internal/
+	// container address (e.g. 172.x under Docker Desktop) that is not routable from the
+	// host running the differ. When the user forces the external network, gocbcore can only
+	// bootstrap if its seed is reachable, so rewrite the seed host to the user-supplied
+	// connection host (keeping the KV port). gocbcore then resolves node addresses from the
+	// external alternateAddresses in the cluster config.
+	if base.NetworkType == "external" {
+		if refConnStr, err := dcpDriver.ref.MyConnectionStr(); err == nil {
+			if _, kvPort, splitErr := net.SplitHostPort(bucketConnStr); splitErr == nil {
+				bucketConnStr = net.JoinHostPort(xdcrBase.GetHostName(refConnStr), kvPort)
+			}
+		}
 	}
 
 	useSecurePrefix := dcpDriver.ref.HttpAuthMech() == xdcrBase.HttpAuthMechHttps

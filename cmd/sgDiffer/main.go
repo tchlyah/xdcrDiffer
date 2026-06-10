@@ -58,6 +58,7 @@ type sgOptions struct {
 	timeout            int
 	numberOfRetries    int
 	mutationBatchSize  int
+	networkType        string
 	debugMode          bool
 }
 
@@ -84,6 +85,7 @@ func sgArgParse() {
 	flag.IntVar(&sgOpts.timeout, "timeout", 60, "verify GET timeout seconds")
 	flag.IntVar(&sgOpts.numberOfRetries, "numberOfRetries", 0, "verify retry count")
 	flag.IntVar(&sgOpts.mutationBatchSize, "mutationDifferBatchSize", 100, "verify batch size")
+	flag.StringVar(&sgOpts.networkType, "networkType", "auto", "gocbcore network type: auto|default|external. Use 'external' when Couchbase runs under Docker Desktop on macOS (internal node addresses not routable from host)")
 	flag.BoolVar(&sgOpts.debugMode, "debugMode", false, "enable debug logging")
 	flag.Parse()
 }
@@ -120,6 +122,7 @@ func main() {
 	if sgOpts.debugMode {
 		xdcrLog.DefaultLoggerContext.SetLogLevel(xdcrLog.LogLevelDebug)
 	}
+	base.NetworkType = sgOpts.networkType
 	logger := xdcrLog.NewLogger("sgDiffer", xdcrLog.DefaultLoggerContext)
 
 	srcDir := sgOpts.outputDir + base.FileDirDelimiter + "sg-source"

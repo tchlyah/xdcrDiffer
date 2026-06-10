@@ -135,3 +135,9 @@ const Uint32MaxVal uint32 = 1<<32 - 1
 // means that it'll be received as expiry event (supported >= 6.5) and if it's true, then it means that it's received as
 // deletion event (pre-6.5 behavior).
 var ExcludeExpiryDCPEvents bool = false
+
+// NetworkType selects which network the gocbcore (DCP + verify) agents use from the cluster config.
+// "" / "auto" lets gocbcore auto-detect; "external" forces use of alternateAddresses (needed when the
+// node's internal/default address is not routable from the host, e.g. Couchbase under Docker Desktop on
+// macOS where only published ports via localhost reach the container). "default" forces the internal address.
+var NetworkType string = ""
